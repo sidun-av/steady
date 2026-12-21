@@ -1,0 +1,29 @@
+services:
+  steady:
+    image: ghcr.io/sidun-av/steady:latest
+    restart: unless-stopped
+    ports: ["8099:8099"]
+    # env_file: ./steady.env       # TELEGRAM_TOKEN, TELEGRAM_CHAT, STEADY_PASSWORD
+    volumes:
+      - ./steady.yml:/steady.yml:ro
+      - data:/data
+      - /:/host:ro,rslave          # this machine's numbers; not needed with node_exporter
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [default, docker-proxy]
+
+  # The docker socket is as good as root on the machine. This lets steady list
+  # containers and nothing else. In steady.yml: docker: http://docker-proxy:2375
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment: {CONTAINERS: "1", POST: "0"}
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+    networks: [docker-proxy]
+
+volumes:
+  data:
+networks:
+  docker-proxy:
+    internal: true

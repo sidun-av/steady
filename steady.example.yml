@@ -1,0 +1,63 @@
+# Everything is optional. ${NAME} in a value comes from the environment.
+url: https://steady.example.com   # links in messages lead here
+language: en                      # of messages: en or ru
+# password: ${STEADY_PASSWORD}    # without one, put a proxy with a sign-in in front
+
+hosts:
+  - name: Server                  # no node_exporter: this machine itself
+    docker: http://docker-proxy:2375   # or unix:///var/run/docker.sock
+    # network: eth0               # the busiest interface by default
+    # disks: [/, /mnt/media]      # all real disks by default
+  - name: NAS
+    node_exporter: http://nas.internal:9100
+
+# Where the graphs turn yellow and red.
+limits:
+  cpu: {high: 60, crit: 90}
+  memory: {high: 80, crit: 95}
+  temperature: {high: 70, crit: 90}
+  network: {high: 500, crit: 900} # Mbit/s
+  disk: {high: 80, crit: 90}
+
+# When a machine itself is a reason to write (0: never).
+alerts:
+  disk: 90                        # % full
+  # temperature: 95               # °C, 5 minutes on end
+  # memory: 97                    # %, 5 minutes on end
+
+checks:
+  - name: Website
+    group: Sites
+    http: https://example.com
+  - name: Photos
+    group: Apps
+    http: http://photos.internal:2283/api/ping
+    contains: pong
+    action: restart-photos
+  - name: Router
+    group: Network
+    tcp: 192.168.1.1:443
+  - name: DNS
+    group: Network
+    dns: example.com
+    server: 192.168.1.2
+  - name: Database
+    group: Apps
+    container: postgres
+  - name: Backup
+    group: Jobs
+    push: change-me-to-something-long   # curl -fsS http://steady:8099/push/<token>
+    every: 25h
+
+# Buttons in Telegram, shown while the check that names them is down.
+actions:
+  restart-photos:
+    label: Restart Photos
+    url: http://portainer.internal/api/webhooks/photos
+    headers: {Authorization: "Bearer ${RESTART_KEY}"}
+
+telegram:
+  token: ${TELEGRAM_TOKEN}
+  chat: ${TELEGRAM_CHAT}
+# webhook: https://example.com/hook          # gets every message as JSON
+# heartbeat: https://hc-ping.com/<uuid>      # somebody outside who notices when this machine is off
