@@ -14,7 +14,7 @@ One small program instead of an uptime checker, a metrics database, a dashboard 
 - **Messages** — Telegram or a webhook. What fails together is told together, in one message that is kept current: more services, some back, all back. A short blip is not told at all
 - **Buttons in Telegram** — check now, mute, and your own actions, such as restarting the service that is down
 
-With one machine, 40 containers and 30 checks it takes about 10 MB of memory. Files on the disk have a fixed size and never grow: about 750 KB for each number of a machine, 600 KB for each number of a container or check.
+With one machine, 40 containers and 30 checks it takes about 10 MB of memory. Files on the disk have a fixed size and never grow: about 800 KB for each number of a machine, 600 KB for each number of a container or check.
 
 ![A graph](docs/graph.png)
 
