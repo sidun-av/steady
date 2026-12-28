@@ -61,8 +61,8 @@ var languages = map[string]words{
 			}
 			return s(n, "service") + " are not responding"
 		},
-		down:  map[string]string{"": "%s is not responding", "disk": "%s is almost full", "temperature": "%s is too high", "memory": "%s is almost used up", "push": "%s: no report", "container": "%s is not running"},
-		up:    map[string]string{"": "%s works again", "disk": "%s has room again", "temperature": "%s is normal again", "memory": "%s is normal again", "push": "%s reported again", "container": "%s is running again"},
+		down:  map[string]string{"": "%s is not responding", "disk": "%s is almost full", "temperature": "%s is too high", "memory": "%s is almost used up", "push": "%s: no report", "container": "%s is not running", "speed": "%s is low"},
+		up:    map[string]string{"": "%s works again", "disk": "%s has room again", "temperature": "%s is normal again", "memory": "%s is normal again", "push": "%s reported again", "container": "%s is running again", "speed": "%s is normal again"},
 		allUp: "Everything works again", allWork: "Everything works", since: "Since %s", already: "%d back", list: "Full list", other: "Other",
 		recovered: "Everything works again. It took %s.", minute: "less than a minute", min: "%d min", hour: "%d h", day: "%d d",
 		certs: func(d int) string { return "Certificate expires in " + s(d, "day") },
@@ -83,8 +83,8 @@ var languages = map[string]words{
 		notAnswering: func(n int) string {
 			return "Не " + plural(n, "отвечает", "отвечают", "отвечают") + fmt.Sprintf(" %d %s", n, plural(n, "сервис", "сервиса", "сервисов"))
 		},
-		down:  map[string]string{"": "%s не отвечает", "disk": "%s: диск почти заполнен", "temperature": "%s: слишком высокая", "memory": "%s: почти закончилась", "push": "%s: нет отчёта", "container": "%s не запущен"},
-		up:    map[string]string{"": "%s снова работает", "disk": "%s: место снова есть", "temperature": "%s: снова в норме", "memory": "%s: снова в норме", "push": "%s: отчёт пришёл", "container": "%s снова запущен"},
+		down:  map[string]string{"": "%s не отвечает", "disk": "%s: диск почти заполнен", "temperature": "%s: слишком высокая", "memory": "%s: почти закончилась", "push": "%s: нет отчёта", "container": "%s не запущен", "speed": "%s: ниже нормы"},
+		up:    map[string]string{"": "%s снова работает", "disk": "%s: место снова есть", "temperature": "%s: снова в норме", "memory": "%s: снова в норме", "push": "%s: отчёт пришёл", "container": "%s снова запущен", "speed": "%s: снова в норме"},
 		allUp: "Всё снова работает", allWork: "Всё работает", since: "С %s", already: "%d уже в порядке", list: "Полный список", other: "Прочее",
 		recovered: "Всё снова работает. Простой %s.", minute: "меньше минуты", min: "%d мин", hour: "%d ч", day: "%d дн",
 		certs: func(d int) string {
@@ -222,13 +222,14 @@ func (w words) cert(days int, hosts []string) (rich, plain string) {
 
 // status answers /status: everything, by group.
 func (w words) status(all []check.Status, muted, now time.Time) (rich, plain string) {
-	down := 0
+	down, known := 0, 0
 	groups := map[string][]check.Status{}
 	var order []string
 	for _, m := range all {
 		if !m.Known {
 			continue
 		}
+		known++
 		if !m.Up {
 			down++
 		}
@@ -245,7 +246,7 @@ func (w words) status(all []check.Status, muted, now time.Time) (rich, plain str
 	if down > 0 {
 		t = mark(down) + w.problems(down)
 	}
-	sub := w.services(len(all)) + " · " + clock(now)
+	sub := w.services(known) + " · " + clock(now)
 	if now.Before(muted) {
 		sub += " · " + fmt.Sprintf(w.mutedTill, clock(muted))
 	}

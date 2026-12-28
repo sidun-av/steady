@@ -31,7 +31,9 @@ type Config struct {
 	Checks   []Check  `yaml:"checks"`
 	Actions  Actions  `yaml:"actions"`
 	Telegram Telegram `yaml:"telegram"`
-	Webhook  string   `yaml:"webhook"`
+	// Speedtest measures the internet connection; nil: never.
+	Speedtest *Speedtest `yaml:"speedtest"`
+	Webhook   string     `yaml:"webhook"`
 	// Heartbeat is asked every minute: a service outside notices the silence
 	// when this whole machine is off.
 	Heartbeat string `yaml:"heartbeat"`
@@ -66,7 +68,20 @@ type Alerts struct {
 	Disk   *float64 `yaml:"disk"`
 	Memory *float64 `yaml:"memory"`
 	Temp   *float64 `yaml:"temperature"`
+	Speed  float64  `yaml:"speed"` // download, Mbit/s
 }
+
+// Speedtest is how the internet connection is measured.
+type Speedtest struct {
+	Every       Duration `yaml:"every"`
+	Duration    Duration `yaml:"duration"`    // of each direction
+	Connections int      `yaml:"connections"` // at the same time
+	Download    string   `yaml:"download"`    // answers GET with many bytes
+	Upload      string   `yaml:"upload"`      // takes a POST of 25 MB
+}
+
+// SpeedCheck is the name of the check that alerts.speed makes.
+const SpeedCheck = "Internet speed"
 
 // Check is one thing that has to answer. Exactly one of HTTP, TCP, DNS,
 // Container and Push says how.
@@ -175,8 +190,26 @@ func Parse(b []byte) (*Config, error) {
 			return nil, err
 		}
 	}
+	// "speedtest:" with nothing under it turns it on as well
+	if c.Speedtest == nil && has(&root, "speedtest") {
+		c.Speedtest = &Speedtest{}
+	}
 	c.defaults()
 	return c, c.validate()
+}
+
+// has says whether the file names a key at its top.
+func has(root *yaml.Node, key string) bool {
+	if len(root.Content) == 0 {
+		return false
+	}
+	m := root.Content[0].Content
+	for i := 0; i+1 < len(m); i += 2 {
+		if m[i].Value == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Limit) or(high, crit float64) {
@@ -204,6 +237,24 @@ func (c *Config) defaults() {
 	if c.Alerts.Disk == nil {
 		v := 90.0
 		c.Alerts.Disk = &v
+	}
+	if s := c.Speedtest; s != nil {
+		if s.Every == 0 {
+			s.Every = Duration(time.Hour)
+		}
+		if s.Duration == 0 {
+			s.Duration = Duration(8 * time.Second)
+		}
+		if s.Connections == 0 {
+			s.Connections = 6
+		}
+		if s.Download == "" {
+			// the service takes no request of 100 MB or more, and refuses some sizes below 20 MB
+			s.Download = "https://speed.cloudflare.com/__down?bytes=25000000"
+		}
+		if s.Upload == "" {
+			s.Upload = "https://speed.cloudflare.com/__up"
+		}
 	}
 	for i := range c.Hosts {
 		if c.Hosts[i].Name == "" {
@@ -361,6 +412,31 @@ func (c *Config) validate() error {
 		}
 		if len(n) > 40 {
 			bad("action %s: the name is too long", n)
+		}
+	}
+	if s := c.Speedtest; s != nil {
+		if time.Duration(s.Every) < 5*time.Minute {
+			bad("speedtest: every must be at least 5m")
+		}
+		if d := time.Duration(s.Duration); d < 2*time.Second || d > time.Minute {
+			bad("speedtest: duration must be between 2s and 1m")
+		}
+		if s.Connections < 1 || s.Connections > 32 {
+			bad("speedtest: connections must be between 1 and 32")
+		}
+		if !isURL(s.Download) || !isURL(s.Upload) {
+			bad("speedtest: download and upload must be full addresses")
+		}
+	}
+	if c.Alerts.Speed < 0 {
+		bad("alerts.speed: must not be negative")
+	}
+	if c.Alerts.Speed > 0 {
+		if c.Speedtest == nil {
+			bad("alerts.speed: there is no speedtest")
+		}
+		if names[SpeedCheck] {
+			bad("check %s: alerts.speed uses this name", SpeedCheck)
 		}
 	}
 	for _, l := range []struct {

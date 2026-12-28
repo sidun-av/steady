@@ -7,12 +7,14 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io/fs"
 	"log"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/sidun-av/steady/internal/check"
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/speed"
 	"github.com/sidun-av/steady/internal/store"
 )
 
@@ -33,6 +36,7 @@ type Server struct {
 	Hosts   []*collect.Host
 	Checks  *check.Runner
 	Alerts  *alert.Engine
+	Speed   *speed.Tester // nil: no speed tests
 	Store   *store.Store
 	Version string
 }
@@ -53,14 +57,11 @@ func (s *Server) Handler() http.Handler {
 	in.HandleFunc("GET /api/state", s.state)
 	in.HandleFunc("GET /api/live", s.live)
 	in.HandleFunc("GET /api/history", s.history)
-	in.HandleFunc("POST /api/check", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Steady") == "" { // another site cannot set it
-			http.Error(w, "X-Steady header is missing", http.StatusForbidden)
-			return
-		}
+	in.HandleFunc("POST /api/check", ours(func(w http.ResponseWriter, _ *http.Request) {
 		s.Checks.Refresh()
 		w.WriteHeader(http.StatusNoContent)
-	})
+	}))
+	in.HandleFunc("POST /api/speedtest", ours(s.speedtest))
 	in.HandleFunc("GET /metrics", s.metrics)
 
 	out := http.NewServeMux()
@@ -103,6 +104,35 @@ func (s *Server) password(next http.Handler) http.Handler {
 	})
 }
 
+// ours takes a request only from steady's own page or a program: another site
+// cannot set the header.
+func ours(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Steady") == "" {
+			http.Error(w, "X-Steady header is missing", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) speedtest(w http.ResponseWriter, r *http.Request) {
+	if s.Speed == nil {
+		http.NotFound(w, r)
+		return
+	}
+	wait, err := s.Speed.Start()
+	switch {
+	case errors.Is(err, speed.ErrRunning):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, speed.ErrSoon):
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
+	default:
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
 func reply(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -133,8 +163,12 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		}
 		events = append(events, x)
 	}
-	reply(w, map[string]any{"now": time.Now().UnixMilli(), "version": s.Version, "limits": s.Config.Limits,
-		"hosts": hosts, "checks": s.Checks.List(), "events": events})
+	all := map[string]any{"now": time.Now().UnixMilli(), "version": s.Version, "limits": s.Config.Limits,
+		"hosts": hosts, "checks": s.Checks.List(), "events": events}
+	if s.Speed != nil {
+		all["speed"] = s.Speed.State()
+	}
+	reply(w, all)
 }
 
 func (s *Server) host(name string) *collect.Host {
@@ -176,6 +210,9 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, _ := strconv.Atoi(r.FormValue("n"))
+	if n == 0 && r.FormValue("speed") != "" {
+		n = 600 // every result, unless there are very many
+	}
 	n = max(20, min(n, 600))
 	to := time.Now()
 	from := to.Add(-span)
@@ -186,13 +223,26 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		}
 		l := make([]point, len(ps))
 		for i, p := range ps {
-			l[i].T = p.T * 1000
-			if !math.IsNaN(p.Avg) {
-				a, m := round(p.Avg), round(p.Max)
-				l[i].Avg, l[i].Max = &a, &m
-			}
+			l[i] = shown(p)
 		}
 		out[k] = l
+	}
+	if r.FormValue("speed") != "" {
+		if s.Speed == nil {
+			http.NotFound(w, r)
+			return
+		}
+		every := time.Duration(s.Config.Speedtest.Every)
+		for _, k := range speed.Series {
+			// every slot of the ring: the few that have a result are picked out
+			ps, err := s.Store.Range("speed."+k, store.Sparse, from, to, math.MaxInt32)
+			if err != nil {
+				log.Printf("history: %v", err)
+			}
+			out[k] = sparse(ps, from, to, n, every)
+		}
+		reply(w, out)
+		return
 	}
 	if c := r.FormValue("check"); c != "" {
 		ps, err := s.Checks.History(c, from, to, n)
@@ -216,6 +266,56 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		add(k, ps, err)
 	}
 	reply(w, out)
+}
+
+func shown(p store.Point) point {
+	x := point{T: p.T * 1000}
+	if !math.IsNaN(p.Avg) {
+		a, m := round(p.Avg), round(p.Max)
+		x.Avg, x.Max = &a, &m
+	}
+	return x
+}
+
+// sparse makes a graph of numbers that come now and then: only the moments that
+// have one, joined into at most n, and a hole only where some are missing.
+func sparse(ps []store.Point, from, to time.Time, n int, every time.Duration) []point {
+	step := max(1, int64(to.Sub(from).Seconds())/int64(n))
+	var known []store.Point
+	var sum, count, last int64
+	join := func(p store.Point) {
+		k := &known[len(known)-1]
+		sum, count = sum+p.T, count+1
+		k.T, k.Avg, k.Max = sum/count, k.Avg+(p.Avg-k.Avg)/float64(count), math.Max(k.Max, p.Max)
+	}
+	for _, p := range ps {
+		if math.IsNaN(p.Avg) || p.T < from.Unix() {
+			continue
+		}
+		if at := (p.T - from.Unix()) / step; len(known) > 0 && at == last {
+			join(p)
+		} else {
+			known, sum, count, last = append(known, p), p.T, 1, at
+		}
+	}
+	// what counts as missing follows from how often there are results
+	var gaps []int64
+	for i := 1; i < len(known); i++ {
+		gaps = append(gaps, known[i].T-known[i-1].T)
+	}
+	usual := max(step, int64(every.Seconds()))
+	if len(gaps) > 0 {
+		slices.Sort(gaps)
+		usual = max(usual, gaps[len(gaps)/2])
+	}
+	out := []point{}
+	for i, p := range known {
+		if i > 0 && 2*(p.T-known[i-1].T) > 3*usual {
+			out = append(out, point{T: (p.T + known[i-1].T) * 500})
+		}
+		out = append(out, shown(p))
+	}
+	return out
 }
 
 var fine = map[string]bool{"cpu": true, "mem": true, "temp": true, "nvme": true, "rx": true, "tx": true}
@@ -283,6 +383,19 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 				gauge("container_cpu_percent", `,name="`+escape.Replace(c.Name)+`"`, &c.CPU)
 				gauge("container_memory_bytes", `,name="`+escape.Replace(c.Name)+`"`, &c.Mem)
 			}
+		}
+	}
+	if s.Speed != nil {
+		if l := s.Speed.State().Last; l != nil {
+			gauge := func(name string, v *float64, scale float64) {
+				if v != nil {
+					fmt.Fprintf(&b, "steady_speedtest_%s %s\n", name, strconv.FormatFloat(*v*scale, 'f', -1, 64))
+				}
+			}
+			gauge("download_bits_per_second", l.Down, 1)
+			gauge("upload_bits_per_second", l.Up, 1)
+			gauge("ping_seconds", l.Ping, 0.001)
+			fmt.Fprintf(&b, "steady_speedtest_timestamp_seconds %d\n", l.At/1000)
 		}
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

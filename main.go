@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/sidun-av/steady/internal/check"
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/speed"
 	"github.com/sidun-av/steady/internal/store"
 	"github.com/sidun-av/steady/internal/web"
 )
@@ -39,8 +42,12 @@ func main() {
 		return
 	case "":
 	case "check-config", "healthcheck":
+	case "import-speedtest":
+		if flag.NArg() != 2 {
+			log.Fatal("usage: steady import-speedtest FILE.csv (stop steady first)")
+		}
 	default:
-		log.Fatalf("unknown command %q: check-config, healthcheck, version or nothing", flag.Arg(0))
+		log.Fatalf("unknown command %q: check-config, healthcheck, import-speedtest, version or nothing", flag.Arg(0))
 	}
 	c, err := config.Load(*path)
 	if os.IsNotExist(err) && flag.Arg(0) != "check-config" {
@@ -54,10 +61,12 @@ func main() {
 	case "check-config":
 		fmt.Printf("%d machines, %d checks\n", len(c.Hosts), len(c.Checks))
 	case "healthcheck":
-		_, port, _ := net.SplitHostPort(c.Listen)
-		res, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://127.0.0.1:" + port + "/healthz")
-		if err != nil || res.StatusCode != http.StatusOK {
+		if !healthy(c.Listen) {
 			os.Exit(1)
+		}
+	case "import-speedtest":
+		if err := importSpeed(c, flag.Arg(1)); err != nil {
+			log.Fatal(err)
 		}
 	default:
 		if err := run(c); err != nil {
@@ -79,8 +88,18 @@ func run(c *config.Config) error {
 		hosts = append(hosts, x)
 		go x.Run(ctx)
 	}
-	checks := check.New(c, hosts, st)
+	tests := speed.New(c, st)
+	var own []check.Own
+	if tests != nil && c.Alerts.Speed > 0 {
+		own = append(own, check.Own{Name: config.SpeedCheck, Kind: "speed", Ask: tests.Check})
+	}
+	checks := check.New(c, hosts, st, own...)
 	alerts := alert.New(c, checks)
+	var tested sync.WaitGroup
+	if tests != nil {
+		tested.Add(1)
+		go func() { defer tested.Done(); tests.Run(ctx) }()
+	}
 	done := make(chan struct{})
 	go func() { checks.Run(ctx, hosts, *c.Alerts.Disk); close(done) }()
 	go alerts.Run(ctx)
@@ -88,13 +107,56 @@ func run(c *config.Config) error {
 		go heartbeat(ctx, c.Heartbeat)
 	}
 	log.Printf("steady %s: %d machines, %d checks, listening on %s", version, len(hosts), len(c.Checks), c.Listen)
-	err = (&web.Server{Config: c, Hosts: hosts, Checks: checks, Alerts: alerts, Store: st, Version: version}).Serve(ctx)
+	err = (&web.Server{Config: c, Hosts: hosts, Checks: checks, Alerts: alerts, Speed: tests, Store: st, Version: version}).Serve(ctx)
 	stop()
 	<-done
+	tested.Wait()
 	if e := st.Close(); err == nil {
 		err = e
 	}
 	return err
+}
+
+// healthy asks the page of the steady that runs here.
+func healthy(listen string) bool {
+	host, port, _ := net.SplitHostPort(listen)
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	res, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return false
+	}
+	res.Body.Close()
+	return res.StatusCode == http.StatusOK
+}
+
+func importSpeed(c *config.Config, path string) error {
+	if healthy(c.Listen) {
+		return errors.New("steady is running here: stop it first, it would write over what is imported")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := store.Open(filepath.Join(c.DataDir, "series"))
+	if err != nil {
+		return err
+	}
+	res, err := speed.Import(f, c.DataDir, st, time.Now())
+	if e := st.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%d results read, %d entered", res.Rows, res.Taken)
+	if res.Taken < res.Rows {
+		fmt.Print(" (the rest are older than 400 days, in the future, empty or there already)")
+	}
+	fmt.Println()
+	return nil
 }
 
 // heartbeat tells somebody outside every minute that this machine lives.

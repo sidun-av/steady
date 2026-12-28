@@ -1,5 +1,6 @@
 // Demo fills a data directory with a made-up month and plays a machine, a
-// docker and a few services, to look at the page without any of them:
+// docker, a few services and a speed test server, to look at the page without
+// any of them:
 //
 //	go run ./tools/demo        (then open http://localhost:8099)
 package main
@@ -43,6 +44,46 @@ func load(t time.Time) float64 {
 	return v
 }
 
+// speeds is a made-up year of hourly speed tests, a little slower in the
+// evenings, with one failed now and then. It returns the last one.
+func speeds(st *store.Store, now time.Time) map[string]any {
+	var last map[string]any
+	n := 0
+	for t := now.Add(-365 * day).Truncate(time.Hour).Add(17 * time.Minute); t.Before(now); t = t.Add(time.Hour) {
+		if n++; n%67 == 0 {
+			continue
+		}
+		evening := math.Exp(-math.Pow(float64(t.Hour())-20.5, 2) / 4)
+		down := 935e6 - evening*190e6 - rand.Float64()*40e6
+		up := 97e6 - evening*9e6 - rand.Float64()*5e6
+		ping, jitter := 11+evening*5+rand.Float64()*2, 0.6+evening+rand.Float64()*0.7
+		for k, v := range map[string]float64{"down": down, "up": up, "ping": ping, "jitter": jitter} {
+			must(st.Add("speed."+k, store.Sparse, t, v))
+		}
+		last = map[string]any{"at": t.UnixMilli(), "down": down, "up": up, "ping": ping, "jitter": jitter}
+	}
+	return last
+}
+
+// pacer lets so many bytes per second through, for all connections together,
+// so that "Test now" finds a believable line.
+type pacer struct {
+	mu   sync.Mutex
+	rate float64
+	free time.Time
+}
+
+func (p *pacer) wait(n int) {
+	p.mu.Lock()
+	if now := time.Now(); p.free.Before(now) {
+		p.free = now
+	}
+	p.free = p.free.Add(time.Duration(float64(n) / p.rate * float64(time.Second)))
+	until := p.free
+	p.mu.Unlock()
+	time.Sleep(time.Until(until))
+}
+
 func must(err error) {
 	if err != nil {
 		log.Fatal(err)
@@ -78,6 +119,7 @@ func main() {
 			t = t.Add(20 * time.Second)
 		}
 	}
+	last := speeds(st, now)
 	must(st.Close())
 
 	type m = map[string]any
@@ -106,19 +148,20 @@ func main() {
 		must(err)
 		must(os.WriteFile(filepath.Join(dir, name), b, 0o600))
 	}
+	write("speed.json", m{"phase": 17 * time.Minute, "tried": time.UnixMilli(last["at"].(int64)), "last": last})
 	write("checks.json", checks)
 	write("events.json", m{"log": []m{event(16*day, 47*time.Minute, sites[:6]...), event(9*day, 4*time.Minute, "Documents"), event(31*time.Hour, 11*time.Minute, "Photos", "Media")}})
 
 	var idle, busy, rx, tx float64
-	last := now.Add(-time.Minute)
+	read := now.Add(-time.Minute)
 	mux := http.NewServeMux()
 	var mu sync.Mutex
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		t := time.Now()
-		sec, l := t.Sub(last).Seconds(), 21+7*math.Sin(float64(t.Unix())/9)+rand.Float64()*5
-		last = t
+		sec, l := t.Sub(read).Seconds(), 21+7*math.Sin(float64(t.Unix())/9)+rand.Float64()*5
+		read = t
 		busy, idle = busy+sec*l/100, idle+sec*(1-l/100)
 		rx, tx = rx+sec*3e6*(0.7+rand.Float64()), tx+sec*6e5*(0.7+rand.Float64())
 		fmt.Fprintf(w, "node_cpu_seconds_total{mode=\"idle\"} %f\nnode_cpu_seconds_total{mode=\"user\"} %f\nnode_load1 0.8\n", idle, busy)
@@ -151,6 +194,26 @@ func main() {
 			}
 		}
 	})
+	down, up := &pacer{rate: 930e6 / 8}, &pacer{rate: 97e6 / 8}
+	mux.HandleFunc("GET /down", func(w http.ResponseWriter, _ *http.Request) {
+		b := make([]byte, 64<<10)
+		for range 400 {
+			down.wait(len(b))
+			if _, err := w.Write(b); err != nil {
+				return
+			}
+		}
+	})
+	mux.HandleFunc("POST /up", func(_ http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 64<<10)
+		for {
+			n, err := r.Body.Read(b)
+			up.wait(n)
+			if err != nil {
+				return
+			}
+		}
+	})
 	mux.HandleFunc("/ok/{ms}", func(_ http.ResponseWriter, r *http.Request) {
 		d, _ := time.ParseDuration(r.PathValue("ms") + "ms")
 		time.Sleep(d)
@@ -158,6 +221,7 @@ func main() {
 	go func() { log.Fatal(http.ListenAndServe("127.0.0.1:8098", mux)) }()
 
 	var c strings.Builder
+	fmt.Fprintf(&c, "speedtest: {download: 'http://127.0.0.1:8098/down', upload: 'http://127.0.0.1:8098/up'}\n")
 	fmt.Fprintf(&c, "data_dir: %s\nhosts: [{name: Server, node_exporter: 'http://127.0.0.1:8098', docker: 'http://127.0.0.1:8098'}]\nchecks:\n", dir)
 	for i, s := range sites {
 		g := "Apps"

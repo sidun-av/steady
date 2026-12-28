@@ -24,6 +24,16 @@ alerts:
   disk: 90                        # % full
   # temperature: 95               # °C, 5 minutes on end
   # memory: 97                    # %, 5 minutes on end
+  # speed: 500                    # Mbit/s down, three tests in a row (needs speedtest)
+
+# How fast the internet connection is. Off unless the block is there. Each test
+# moves about your speed × duration of data each way: see README.
+# speedtest:
+#   every: 1h
+#   duration: 8s                  # of each direction
+#   connections: 6
+#   download: https://speed.cloudflare.com/__down?bytes=25000000
+#   upload: https://speed.cloudflare.com/__up
 
 checks:
   - name: Website

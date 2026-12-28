@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExampleIsValid(t *testing.T) {
@@ -36,6 +37,14 @@ func TestMistakesAreNamed(t *testing.T) {
 		"checks: [{name: a, push: abc}]":                             "at least 8",
 		"limits: {cpu: {high: 90, crit: 50}}":                        "below crit",
 		"telegram: {token: a}":                                       "both",
+		"speedtest: {every: 1m}":                                     "at least 5m",
+		"speedtest: {duration: 1s}":                                  "between 2s and 1m",
+		"speedtest: {connections: 100}":                              "between 1 and 32",
+		"speedtest: {upload: x}":                                     "full addresses",
+		"speedtest: {evry: 1h}":                                      "evry",
+		"alerts: {speed: 100}":                                       "no speedtest",
+		"speedtest: {}\nalerts: {speed: -1}":                         "negative",
+		"speedtest: {}\nalerts: {speed: 1}\nchecks: [{name: Internet speed, tcp: \"b:1\"}]": "uses this name",
 	} {
 		if _, err := Parse([]byte(text)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", text, err, want)
@@ -63,5 +72,22 @@ func TestStatus(t *testing.T) {
 func TestEmptyFileIsFine(t *testing.T) {
 	if _, err := Parse(nil); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestSpeedtestIsOffUnlessNamed(t *testing.T) {
+	c, err := Parse([]byte("password: x"))
+	if err != nil || c.Speedtest != nil {
+		t.Fatal(c.Speedtest, err)
+	}
+	for _, text := range []string{"speedtest:", "speedtest: {}", "speedtest:\n  # every: 2h\n"} {
+		c, err := Parse([]byte(text))
+		if err != nil || c.Speedtest == nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+		if s := c.Speedtest; time.Duration(s.Every) != time.Hour || time.Duration(s.Duration) != 8*time.Second || s.Connections != 6 ||
+			!strings.HasPrefix(s.Download, "https://speed.cloudflare.com/__down?bytes=") || s.Upload != "https://speed.cloudflare.com/__up" {
+			t.Errorf("%q: %+v", text, s)
+		}
 	}
 }

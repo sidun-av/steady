@@ -147,18 +147,28 @@ func (b *Engine) command(ctx context.Context, text string) {
 		t := b.mute(ctx, 0)
 		_, err = b.tg.send(ctx, "<p>"+t+"</p>", t, nil, true)
 	case "/status", "/start":
-		b.mu.Lock()
-		rich, plain := b.w.status(b.list, b.st.Muted, b.now())
-		b.mu.Unlock()
-		var keys [][]Key
-		if o := b.open(); o != nil {
-			keys = [][]Key{o}
+		err = b.status(ctx)
+	default:
+		if b.tg.Chat > 0 { // a private chat: whatever is asked, this is the answer
+			err = b.status(ctx)
 		}
-		_, err = b.tg.send(ctx, rich, plain, keys, true)
 	}
 	if err != nil {
 		log.Printf("telegram: %v", err)
 	}
+}
+
+// status answers with everything that is watched.
+func (b *Engine) status(ctx context.Context) error {
+	b.mu.Lock()
+	rich, plain := b.w.status(b.list, b.st.Muted, b.now())
+	b.mu.Unlock()
+	var keys [][]Key
+	if o := b.open(); o != nil {
+		keys = [][]Key{o}
+	}
+	_, err := b.tg.send(ctx, rich, plain, keys, true)
+	return err
 }
 
 // press answers a button with a short text; true shows it as a window.

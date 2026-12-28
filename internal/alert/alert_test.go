@@ -268,3 +268,95 @@ func TestDiskIsNotCalledSilent(t *testing.T) {
 		}
 	}
 }
+
+func TestWebhookHearsTheEndOnceWhileTelegramIsUnreachable(t *testing.T) {
+	r := setup(t, "en")
+	var heard []string
+	hook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		var in map[string]any
+		_ = json.NewDecoder(req.Body).Decode(&in)
+		heard = append(heard, in["event"].(string))
+	}))
+	defer hook.Close()
+	r.webhook = hook.URL
+	r.run(2*time.Minute, "a")
+	r.f.fail = true
+	r.run(5*time.Minute, "")
+	if len(heard) != 2 || heard[0] != "down" || heard[1] != "up" {
+		t.Fatalf("%d: %v", len(heard), heard)
+	}
+	r.f.fail = false
+	r.run(time.Minute, "")
+	if len(heard) != 2 || len(r.st.Old) != 0 {
+		t.Errorf("%v, %d left", heard, len(r.st.Old))
+	}
+}
+
+// The checks of the disks appear only once a machine has been read.
+func TestARestartDoesNotCallWhatIsNotThereYetBack(t *testing.T) {
+	r := setup(t, "en")
+	disk := check.Status{Name: "NAS /data", Kind: "disk", Known: true}
+	look := func(d time.Duration, list ...check.Status) {
+		r.w.list = list
+		for i := time.Duration(0); i < d; i += lookEvery {
+			r.clock = r.clock.Add(lookEvery)
+			r.look(context.Background())
+		}
+	}
+	look(time.Minute, disk)
+	again := New(&config.Config{DataDir: strings.TrimSuffix(r.file, "/events.json"), Language: "en"}, r.w)
+	again.tg, again.now, again.url, again.actions = r.tg, r.now, r.url, r.actions
+	r.Engine = again
+	sent := len(r.f.calls)
+	look(20 * time.Second)
+	if len(r.f.calls) != sent || r.st.Event == nil || r.st.Event.down() != 1 {
+		t.Fatalf("%v, %+v", r.f.calls[sent:], r.st.Event)
+	}
+	look(10*time.Second, disk)
+	// one that really is gone from the config cannot come back
+	look(2 * time.Minute)
+	if r.st.Event != nil {
+		t.Errorf("still going on: %+v", r.st.Event.Hits)
+	}
+}
+
+func TestStatusCountsWhatItLists(t *testing.T) {
+	rich, _ := languages["en"].status([]check.Status{{Name: "a", Known: true, Up: true}, {Name: "new"}}, time.Time{}, time.Now())
+	if !strings.Contains(rich, "1 service ·") {
+		t.Error(rich)
+	}
+}
+
+func TestAnyWordInAPrivateChatAsksForTheStatus(t *testing.T) {
+	r := setup(t, "en")
+	r.w.down("")
+	r.look(context.Background())
+	var u update
+	_ = json.Unmarshal([]byte(`{"message":{"text":"how is it","chat":{"id":7}}}`), &u)
+	r.handle(context.Background(), u)
+	if len(r.f.calls) != 1 || !strings.Contains(r.f.html(0), "Everything works") {
+		t.Fatal(r.f.calls)
+	}
+	// a group talks about other things
+	r.tg.Chat = -100
+	u.Message.Chat.ID = -100
+	r.handle(context.Background(), u)
+	if len(r.f.calls) != 1 {
+		t.Error(r.f.calls)
+	}
+}
+
+func TestSlowInternetIsNamed(t *testing.T) {
+	e := &Event{Hits: map[string]*Hit{"Internet speed": {Name: "Internet speed", Kind: "speed"}}}
+	for lang, want := range map[string][2]string{"en": {"Internet speed is low", "Internet speed is normal again"}, "ru": {"Internet speed: ниже нормы", "Internet speed: снова в норме"}} {
+		w := languages[lang]
+		e.Hits["Internet speed"].Up = time.Time{}
+		if s := w.title(e); s != want[0] {
+			t.Error(s)
+		}
+		e.Hits["Internet speed"].Up = time.Now()
+		if s := w.title(e); s != want[1] {
+			t.Error(s)
+		}
+	}
+}

@@ -137,8 +137,9 @@ func TestRunAsksAll(t *testing.T) {
 	st, _ := store.Open(c.DataDir + "/s")
 	r := New(c, nil, st)
 	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	go r.Run(ctx, nil, 90)
+	done := make(chan struct{})
+	go func() { r.Run(ctx, nil, 90); close(done) }()
+	defer func() { stop(); <-done }() // it saves as it leaves
 	for i := 0; i < 100; i++ {
 		if s := r.List()[0]; s.Known {
 			if !s.Up {

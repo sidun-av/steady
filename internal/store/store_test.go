@@ -97,3 +97,20 @@ func TestLongRangeUsesTheCoarseRing(t *testing.T) {
 		t.Errorf("%d of %d known", known, len(ps))
 	}
 }
+
+func TestFlushWritesBeforeTheSlotIsOver(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	_ = s.Add("x", Sparse, t0, 5)
+	if err := s.Flush("x"); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := Open(dir) // as after a crash: the first was never closed
+	ps, _ := other.Range("x", Sparse, t0.Add(-time.Hour), t0.Add(time.Hour), 1000)
+	for _, p := range ps {
+		if p.Avg == 5 {
+			return
+		}
+	}
+	t.Error("not on the disk")
+}

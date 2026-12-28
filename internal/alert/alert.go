@@ -25,6 +25,7 @@ const (
 	longEvent  = 5 * time.Minute  // the end of a longer one is a message of its own
 	keep       = 200              // events remembered
 	retryAfter = 15 * time.Second // after a message that did not go out
+	appear     = time.Minute      // after a start some checks are not there yet: a disk waits for its machine
 )
 
 // Hit is one check of an event.
@@ -41,7 +42,8 @@ type Event struct {
 	LastUp time.Time       `json:"last_up"` // when the last one came back; zero while any is down
 	Hits   map[string]*Hit `json:"hits"`
 	Told   bool            `json:"told"`
-	Hook   bool            `json:"hook"` // the webhook knows of the beginning
+	Hook   bool            `json:"hook"`              // the webhook knows of the beginning
+	HookUp bool            `json:"hook_up,omitempty"` // and of the end
 	MsgID  int             `json:"msg_id,omitempty"`
 	Shown  string          `json:"shown,omitempty"` // what the message shows now
 	Late   bool            `json:"late,omitempty"`  // everything was back before the first message could go out
@@ -89,6 +91,7 @@ type Engine struct {
 	now     func() time.Time
 	client  *http.Client
 	retry   time.Time // nothing is sent before: the last try failed
+	started time.Time // the first look
 
 	viewMu sync.Mutex // the page must not wait for Telegram
 	view   []*Event
@@ -144,6 +147,9 @@ func (b *Engine) look(ctx context.Context) {
 // step moves the event on. It only changes the state; sync tells the world.
 func (b *Engine) step(list []check.Status) {
 	now := b.now()
+	if b.started.IsZero() {
+		b.started = now
+	}
 	e := b.st.Event
 	seen := map[string]bool{}
 	for _, m := range list {
@@ -171,7 +177,7 @@ func (b *Engine) step(list []check.Status) {
 		return
 	}
 	for name, h := range e.Hits {
-		if !seen[name] && h.Up.IsZero() {
+		if !seen[name] && h.Up.IsZero() && now.Sub(b.started) >= appear {
 			h.Up = now // taken out of the config: it cannot come back
 		}
 	}
@@ -227,14 +233,14 @@ func (b *Engine) quiet() bool { return b.now().Before(b.st.Muted) }
 
 func (b *Engine) show(ctx context.Context, e *Event) bool {
 	ok := true
-	if b.webhook != "" && (!e.Hook || e.Ended) {
+	if b.webhook != "" && (!e.Hook || e.Ended && !e.HookUp) {
 		if err := b.hook(ctx, e); err != nil {
 			log.Printf("webhook: %v", err)
 			b.retry = b.now().Add(retryAfter)
 			// a hook that is gone must not hold the event forever
 			ok = b.now().Sub(e.Start) > 24*time.Hour
 		} else {
-			e.Hook = true
+			e.Hook, e.HookUp = true, e.Ended
 		}
 	}
 	if b.tg == nil {

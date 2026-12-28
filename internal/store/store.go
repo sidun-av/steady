@@ -27,6 +27,9 @@ var (
 	Fine = []Tier{{5, 17280}, {60, 11520}, {900, 38400}}
 	// Light is for the many small series (containers, response times).
 	Light = []Tier{{60, 11520}, {900, 38400}}
+	// Sparse is for what is measured now and then, such as the speed of the
+	// internet: 5 min for 30 days, 1 h for 400 days.
+	Sparse = []Tier{{300, 8640}, {3600, 9600}}
 )
 
 const cell = 12 // slot number uint32, average float32, peak float32
@@ -227,6 +230,79 @@ func (s *Store) Range(name string, tiers []Tier, from, to time.Time, n int) ([]P
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// Flush writes a series to the disk now, instead of when its present slot is
+// over: for values that come so seldom that a crash would take one along.
+func (s *Store) Flush(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.m[name]
+	if x == nil {
+		return nil
+	}
+	for i := range x.tiers {
+		if err := x.flush(i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Value is a number at a moment, for Import.
+type Value struct {
+	At time.Time
+	V  float64
+}
+
+// Import enters values of the past, in any order, and says which of them were
+// taken. A ring gets only what it can still hold, and a slot that
+// already has this time or a newer one is left alone: nothing that is there is
+// overwritten, and importing the same file twice changes nothing.
+func (s *Store) Import(name string, tiers []Tier, values []Value, now time.Time) ([]bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x, err := s.open(name, tiers)
+	if err != nil {
+		return nil, err
+	}
+	taken := make([]bool, len(values))
+	for i, t := range tiers {
+		if err := x.flush(i); err != nil {
+			return nil, err
+		}
+		slots := map[int64]*acc{}
+		from := map[int64][]int{} // slot → which values are in it
+		for k, v := range values {
+			slot := v.At.Unix() / t.Step
+			if slot <= 0 || v.At.After(now) || now.Unix()/t.Step-slot >= t.N || math.IsNaN(v.V) || math.IsInf(v.V, 0) {
+				continue
+			}
+			a := slots[slot]
+			if a == nil {
+				a = &acc{slot: slot, max: math.Inf(-1)}
+				slots[slot] = a
+			}
+			a.sum, a.n, a.max = a.sum+v.V, a.n+1, math.Max(a.max, v.V)
+			from[slot] = append(from[slot], k)
+		}
+		for slot, a := range slots {
+			var b [4]byte
+			_, _ = x.f.ReadAt(b[:], x.offset(i)+slot%t.N*cell) // past the end: zero
+			if int64(binary.LittleEndian.Uint32(b[:])) >= slot {
+				continue
+			}
+			x.cur[i] = *a
+			if err := x.flush(i); err != nil {
+				return nil, err
+			}
+			for _, k := range from[slot] {
+				taken[k] = true
+			}
+		}
+		x.cur[i] = acc{slot: -1} // the next Add reads the slot again
+	}
+	return taken, nil
 }
 
 // Close writes what is still in memory.

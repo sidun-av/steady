@@ -1,32 +1,40 @@
 package web
 
 import (
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sidun-av/steady/internal/alert"
 	"github.com/sidun-av/steady/internal/check"
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/speed"
 	"github.com/sidun-av/steady/internal/store"
 )
 
 func server(t *testing.T, more string) *httptest.Server {
 	t.Helper()
-	c, err := config.Parse([]byte("data_dir: " + t.TempDir() + "\nhosts: [{name: Box}]\nchecks: [{name: 'a \"b\"', group: G, push: token1234}]\n" + more))
+	if !strings.HasPrefix(more, "data_dir: ") {
+		more = "data_dir: " + t.TempDir() + "\n" + more
+	}
+	c, err := config.Parse([]byte("hosts: [{name: Box}]\nchecks: [{name: 'a \"b\"', group: G, push: token1234}]\n" + more))
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(c.DataDir + "/s")
+	st, err := store.Open(c.DataDir + "/series")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hosts := []*collect.Host{collect.NewHost(c.Hosts[0], st)}
 	k := check.New(c, hosts, st)
-	s := httptest.NewServer((&Server{Config: c, Hosts: hosts, Checks: k, Alerts: alert.New(c, k), Store: st, Version: "t"}).Handler())
+	s := httptest.NewServer((&Server{Config: c, Hosts: hosts, Checks: k, Alerts: alert.New(c, k), Speed: speed.New(c, st), Store: st, Version: "t"}).Handler())
 	t.Cleanup(s.Close)
 	return s
 }
@@ -90,5 +98,114 @@ func TestPassword(t *testing.T) {
 	}
 	if _, body := ask(t, "GET", s.URL+"/api/state", "secret"); strings.Contains(body, "token1234") || strings.Contains(body, "secret") {
 		t.Error("a secret is in the state")
+	}
+}
+
+func TestWithoutSpeedTestsThereIsNothingOfThem(t *testing.T) {
+	s := server(t, "")
+	if code, _ := ask(t, "POST", s.URL+"/api/speedtest", "", "X-Steady", "1"); code != 404 {
+		t.Error(code)
+	}
+	if code, _ := ask(t, "GET", s.URL+"/api/history?speed=1&range=24h", ""); code != 404 {
+		t.Error(code)
+	}
+	for _, p := range []string{"/api/state", "/metrics"} {
+		if _, body := ask(t, "GET", s.URL+p, ""); strings.Contains(body, "speed") {
+			t.Error(p, body)
+		}
+	}
+}
+
+func TestSpeed(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	st, err := store.Open(dir + "/series")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// hourly results of two days, one of them missing
+	csv := ""
+	for h := 48; h >= 1; h-- {
+		if h != 10 {
+			csv += fmt.Sprintf("%d,9.3e8,1e8,12\n", now.Add(-time.Duration(h)*time.Hour+10*time.Minute).Unix())
+		}
+	}
+	if _, err := speed.Import(strings.NewReader(csv), dir, st, now); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, "data_dir: "+dir+"\nspeedtest:\n")
+
+	var state struct {
+		Speed speed.State `json:"speed"`
+	}
+	_, body := ask(t, "GET", s.URL+"/api/state", "")
+	if err := json.Unmarshal([]byte(body), &state); err != nil {
+		t.Fatal(err)
+	}
+	if x := state.Speed; x.Every != 3600 || x.Running || x.Last == nil || *x.Last.Down != 9.3e8 || *x.Last.Up != 1e8 || *x.Last.Ping != 12 || x.Last.Jitter != nil {
+		t.Errorf("%+v %s", x, body)
+	}
+	// a week and less show every result, more joins them
+	for r, want := range map[string]int{"24h": 23, "7d": 46, "30d": 30, "1y": 1} {
+		var h map[string][]point
+		_, body := ask(t, "GET", s.URL+"/api/history?speed=1&range="+r, "")
+		if err := json.Unmarshal([]byte(body), &h); err != nil {
+			t.Fatal(err)
+		}
+		known, holes := 0, 0
+		for _, p := range h["down"] {
+			if p.Avg == nil {
+				holes++
+			} else if known++; *p.Avg != 9.3e8 {
+				t.Error(r, *p.Avg)
+			}
+		}
+		// one result is missing: one hole, and every other one is joined
+		if wantHoles := map[string]int{"24h": 1, "7d": 1, "30d": 1, "1y": 0}[r]; known < want-1 || r != "24h" && known > 47 || holes != wantHoles {
+			t.Errorf("%s: %d known, %d holes: %s", r, known, holes, body)
+		}
+		if h["jitter"] == nil || len(h["jitter"]) != 0 {
+			t.Error(r, "jitter", h["jitter"])
+		}
+	}
+	_, body = ask(t, "GET", s.URL+"/metrics", "")
+	for _, want := range []string{"steady_speedtest_download_bits_per_second 930000000\n", "steady_speedtest_upload_bits_per_second 100000000\n",
+		"steady_speedtest_ping_seconds 0.012\n", "steady_speedtest_timestamp_seconds "} {
+		if !strings.Contains(body, want) {
+			t.Errorf("no %q in %s", want, body)
+		}
+	}
+	if code, _ := ask(t, "POST", s.URL+"/api/speedtest", ""); code != 403 {
+		t.Error("a request of another site is taken", code)
+	}
+	// the last one is 50 minutes old
+	if code, _ := ask(t, "POST", s.URL+"/api/speedtest", "", "X-Steady", "1"); code != 202 {
+		t.Error(code)
+	}
+	if code, _ := ask(t, "POST", s.URL+"/api/speedtest", "", "X-Steady", "1"); code != 409 {
+		t.Error("two at once", code)
+	}
+}
+
+func TestSpeedTestIsRateLimited(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/series")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := speed.Import(strings.NewReader(fmt.Sprintf("%d,1e6,1e6,1\n", now.Unix()-10)), dir, st, now); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, "data_dir: "+dir+"\nspeedtest: {}")
+	req, _ := http.NewRequest("POST", s.URL+"/api/speedtest", nil)
+	req.Header.Set("X-Steady", "1")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if wait, _ := strconv.Atoi(res.Header.Get("Retry-After")); res.StatusCode != 429 || wait < 60 || wait > 120 {
+		t.Error(res.StatusCode, wait)
 	}
 }

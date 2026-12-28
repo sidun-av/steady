@@ -52,6 +52,12 @@ h2 small, .muted { color: var(--text-2); font-size: 13px; font-weight: 400; lett
 .ok { --c: var(--ok); } .warn { --c: var(--warn); } .crit { --c: var(--crit); } .off { --c: var(--off); }
 .dot.ok, .dot.warn, .dot.crit { background: var(--c); }
 
+h2 .tools { display: flex; align-items: center; gap: 12px; }
+.button { padding: 5px 14px; border-radius: 8px; background: var(--card); font-size: 13px; font-weight: 500; letter-spacing: 0; white-space: nowrap; }
+.button:hover { background: var(--hover); }
+.button:disabled { background: var(--card); color: var(--text-2); cursor: default; }
+.note { margin-top: 8px; overflow-wrap: anywhere; }
+
 /* a machine */
 .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 .metric { display: block; width: 100%; padding: 14px 16px 12px; }
@@ -112,6 +118,7 @@ dialog .segments { background: light-dark(#e3e3e8, #2c2c2e); }
 .grid { stroke: var(--line); stroke-width: 1; }
 .second { stroke: var(--off); fill: none; stroke-width: 1.25; stroke-linejoin: round; }
 .main { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.dotted { fill: var(--ok); }
 .facts { margin-top: 14px; }
 .fact { display: flex; justify-content: space-between; gap: 16px; padding: 11px 16px; position: relative; }
 .fact + .fact::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 1px; background: var(--line); }

@@ -95,8 +95,15 @@ type Runner struct {
 	gone   map[string]record // checks no longer in the config, kept for a while
 }
 
+// Own is a check that another part of steady answers, such as the speed of the
+// internet. It is believed at once.
+type Own struct {
+	Name, Kind string
+	Ask        func() (ok, known bool, why string)
+}
+
 // New prepares the checks of the config and those the machines bring along.
-func New(c *config.Config, hosts []*collect.Host, st *store.Store) *Runner {
+func New(c *config.Config, hosts []*collect.Host, st *store.Store, own ...Own) *Runner {
 	r := &Runner{store: st, file: filepath.Join(c.DataDir, "checks.json"), now: time.Now, slots: make(chan struct{}, 8), gone: map[string]record{}}
 	for _, k := range c.Checks {
 		it := &item{cfg: k, kind: k.Kind(), every: time.Duration(k.Every), retry: *k.Retries}
@@ -125,6 +132,12 @@ func New(c *config.Config, hosts []*collect.Host, st *store.Store) *Runner {
 				return result{ok: !h.TooFull(*v), unknown: !h.Get().Up, err: fmt.Sprintf("over %.0f %%", *v), cert: noCert}
 			}})
 		}
+	}
+	for _, o := range own {
+		r.add(&item{cfg: config.Check{Name: o.Name, Group: "Machines"}, kind: o.Kind, every: selfEvery, ask: func(context.Context) result {
+			ok, known, why := o.Ask()
+			return result{ok: ok, unknown: !known, err: why, cert: noCert}
+		}})
 	}
 	r.load()
 	return r

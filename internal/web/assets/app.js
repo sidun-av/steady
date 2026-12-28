@@ -19,6 +19,9 @@ function el(tag, props, ...kids) {
 let state = null;
 let failed = 0;
 const sparks = {}; // host → history of the last day
+let speedDay = {}; // the speed tests of the last day
+let speedSeen = 0; // the result speedDay goes up to
+let speedNote = ''; // why Test now did nothing
 let sort = { by: 'cpu', down: true };
 try { sort = JSON.parse(localStorage.getItem('steady-sort')) || sort; } catch { /* a private window */ }
 
@@ -36,6 +39,8 @@ function speed(v) { // bytes/s in, bits/s out
   if (b >= 1e6) return [digits(b / 1e6, b < 1e7 ? 1 : 0), 'Mbps'];
   return [digits(b / 1e3, 0), 'kbps'];
 }
+const rate = (v) => speed(v / 8); // bits/s, as a speed test says it
+const millis = (v) => [digits(v, v < 10 ? 1 : 0), 'ms'];
 const joined = ([v, u]) => (u === '%' ? `${v}%` : `${v} ${u}`);
 const big = ([v, u]) => [v, el('small', {}, u === '%' ? '%' : ` ${u}`)];
 function span(ms) {
@@ -134,6 +139,52 @@ function machine(h) {
         el('span', { class: 'right num muted' }, `${joined(bytes(d.size - d.used))} free of ${joined(bytes(d.size))}`)))) : null);
 }
 
+// ---------- the internet connection ----------
+const SPEED = { down: ['Download', rate], up: ['Upload', rate], ping: ['Ping', millis], jitter: ['Jitter', millis] };
+
+function internet() {
+  const s = state.speed;
+  if (!s) return null;
+  const last = s.last || {};
+  const note = speedNote || (s.error && !s.running ? `Test at ${time(s.tried)} · ${s.error}` : '');
+  return el('section', {},
+    el('h2', {}, 'Internet', el('span', { class: 'tools' },
+      el('small', { class: 'num' }, s.last ? when(s.last.at) : 'Not tested yet'),
+      el('button', { class: 'button', 'data-key': 'speedtest', disabled: s.running, on: { click: testNow } }, s.running ? 'Testing…' : 'Test now'))),
+    el('div', { class: 'metrics' }, Object.entries(SPEED).map(([k, [name, unit]]) => el('button', { class: 'card metric', 'data-key': `speed/${k}`, on: { click: () => openSpeed(k) } },
+      el('div', { class: 'name' }, name),
+      el('div', { class: 'value num' }, last[k] == null ? '–' : big(unit(last[k]))),
+      spark(line(speedDay[k]))))),
+    note ? el('p', { class: 'note muted', role: 'status' }, note) : null);
+}
+
+async function testNow() {
+  speedNote = '';
+  try {
+    const r = await fetch('api/speedtest', { method: 'POST', headers: { 'X-Steady': '1' } });
+    if (r.status === 429) {
+      speedNote = `Not yet. Try again in ${span(1000 * r.headers.get('Retry-After'))}.`;
+      setTimeout(() => { speedNote = ''; render(); }, 10000);
+    }
+    state = await get('api/state');
+  } catch { /* poll tells when steady does not answer */ }
+  render();
+}
+
+async function loadSpeed() {
+  if (!state.speed) return;
+  const seen = state.speed.last ? state.speed.last.at : 0;
+  try { speedDay = await get(`api/history?${q({ speed: 1, range: '24h', n: 144 })}`); speedSeen = seen; } catch { /* next time */ }
+}
+
+function openSpeed(key) {
+  const [name, unit] = SPEED[key];
+  if (range === 'live' || range === '1h') range = '24h'; // an hour has one test
+  const last = () => state.speed.last; // itself: a long range joins several tests into a point
+  open({ title: name, unit, floor: unit === rate ? 1e6 : 10, main: name, sparse: true, latest: () => (last() ? [last()[key], `Latest · ${when(last().at)}`] : null),
+    load: async (r) => [line((await get(`api/history?${q({ speed: 1, range: r, n: width() })}`))[key]), []] });
+}
+
 const checkLevel = (c) => (!c.known ? 'off' : c.up ? 'ok' : 'crit');
 function dayline(c, n) {
   const today = Math.floor(state.now / 864e5), by = {};
@@ -150,7 +201,7 @@ function dayline(c, n) {
 function checks() {
   const groups = new Map();
   for (const c of state.checks) {
-    if (['host', 'disk', 'temperature', 'memory'].includes(c.kind)) { if (!c.known || c.up) continue; } // shown above already
+    if (['host', 'disk', 'temperature', 'memory', 'speed'].includes(c.kind)) { if (!c.known || c.up) continue; } // shown above already
     const g = c.group || 'Checks';
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(c);
@@ -209,7 +260,7 @@ function events() {
 }
 
 // ---------- page ----------
-const VIEWS = { overview: () => [...state.hosts.map(machine), ...checks()], containers, events };
+const VIEWS = { overview: () => [...state.hosts.map(machine), internet(), ...checks()], containers, events };
 function view() { const v = location.hash.slice(1); return VIEWS[v] ? v : 'overview'; }
 
 function render() {
@@ -239,6 +290,7 @@ const q = (o) => new URLSearchParams(o).toString();
 async function poll() {
   if (!document.hidden) {
     try { state = await get('api/state'); failed = 0; } catch { failed++; }
+    if (state && state.speed && state.speed.last && state.speed.last.at !== speedSeen) await loadSpeed();
     render();
   }
   setTimeout(poll, 5000);
@@ -248,6 +300,7 @@ async function pollSparks() {
     await Promise.all(state.hosts.map(async (h) => {
       try { sparks[h.name] = await get(`api/history?${q({ host: h.name, keys: 'cpu,mem,temp,rx', range: '24h', n: 144 })}`); } catch { /* next time */ }
     }));
+    await loadSpeed();
     render();
   }
   setTimeout(pollSparks, state ? 60000 : 300);
@@ -279,12 +332,23 @@ function plot(o, main, second, from, to) {
   if (p.def) s.append(p.def);
   s.append(el('path', { class: 'second', d: path(second, x, y) }), el('path', { d: path(main, x, y, y(0)), fill: p.color, opacity: 0.18 }),
     el('path', { class: 'main', d: path(main, x, y), stroke: p.color }));
+  if (o.sparse) { // few results: each is seen as a dot, also one alone
+    const few = main.filter((m) => m[1] != null);
+    for (const [i, m] of main.entries()) {
+      const alone = (main[i - 1] || [])[1] == null && (main[i + 1] || [])[1] == null;
+      if (m[1] != null && (alone || few.length <= 60)) s.append(el('circle', { class: 'dotted', cx: x(m[0]), cy: y(m[1]), r: 2.5 }));
+    }
+  }
   if (!values.length) s.append(el('text', { x: (W - R) / 2, y: H / 2, 'text-anchor': 'middle' }, 'No data yet'));
   const cross = el('line', { class: 'grid', y1: T, y2: y(0), visibility: 'hidden' });
   s.append(cross);
   box.replaceChildren(s);
   const known = main.filter((m) => m[1] != null);
-  const now = () => { head(o, known.length ? known[known.length - 1][1] : null, 'Now'); cross.setAttribute('visibility', 'hidden'); };
+  const now = () => {
+    const [v, label] = (o.latest && o.latest()) || [known.length ? known[known.length - 1][1] : null, 'Now'];
+    head(o, v, label);
+    cross.setAttribute('visibility', 'hidden');
+  };
   const move = (e) => {
     const r = s.getBoundingClientRect(), t = from + (e.clientX - r.left) * (W / r.width) / (W - R) * (to - from);
     let best = null;
