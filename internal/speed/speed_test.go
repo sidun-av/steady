@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,7 +155,7 @@ func TestARefusalInTheMiddle(t *testing.T) {
 	if r.Down == nil || math.Abs(*r.Down-320e6) > 80e6 {
 		t.Error("down", num(r.Down), err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "download: measured for 1 s, then refused with status 429") || time.Until(until) < 59*time.Minute {
+	if err != nil || time.Until(until) < 59*time.Minute { // a good number is no error, but the server is left alone
 		t.Error(err, until)
 	}
 	// while the connections were still finding their speed: nothing is known
@@ -493,5 +494,49 @@ func TestImportNeverOverwritesANewerSlot(t *testing.T) {
 	}
 	if got := known(t, st, "x", now.Add(-2*time.Hour), now); len(got) != 1 {
 		t.Error(got)
+	}
+}
+
+// A fast line is known long before the time is over, and a server that counts
+// what it gives must not be made to refuse.
+func TestAFastLineIsNotAskedForMoreThanItTakes(t *testing.T) {
+	one := func(ctx context.Context, n *atomic.Int64) error {
+		for ctx.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
+			n.Add(2_500_000) // six of them: 3 GB/s
+		}
+		return nil
+	}
+	start := time.Now()
+	v, err := flood(context.Background(), 6, 30*time.Second, one)
+	if d := time.Since(start); err != nil || v < 5e9 || d > 4*time.Second {
+		t.Errorf("%.0f bit/s in %v, %v", v, d, err)
+	}
+}
+
+func TestFailedTestsAreRemembered(t *testing.T) {
+	c := &config.Config{DataDir: t.TempDir(), Speedtest: &config.Speedtest{Every: config.Duration(time.Hour), Download: "https://speed.example/x"}}
+	c.Alerts.Speed = 100
+	st, err := store.Open(c.DataDir + "/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Unix(1_800_000_000, 0)
+	x := New(c, st)
+	x.now = func() time.Time { return now }
+	v := 500e6
+	x.take(now, Result{Down: &v}, time.Time{}, nil)
+	for range kept + 5 {
+		now = now.Add(time.Hour)
+		x.take(now, Result{}, time.Time{}, errors.New("no way"))
+		if _, _, why := x.Check(); (why != "") != (now.Unix() > 1_800_000_000+24*3600) {
+			t.Fatalf("after %v: %q", now.Sub(time.Unix(1_800_000_000, 0)), why)
+		}
+	}
+	x.take(now, Result{Down: &v}, time.Time{}, nil)
+	s := New(c, st).State() // after a restart
+	if ok, _, _ := x.Check(); !ok || len(s.Tests) != kept || s.Tests[0].Down == nil || s.Tests[1].Error != "no way" || s.Server != "speed.example" {
+		t.Errorf("%+v", s)
 	}
 }

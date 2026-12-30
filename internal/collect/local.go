@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -104,7 +105,8 @@ func (h *local) read(context.Context) (*reading, error) {
 			continue
 		}
 		bs := float64(st.Bsize)
-		r.disks = append(r.disks, disk{dev: f[0], fstype: f[2], mount: m, size: float64(st.Blocks) * bs, free: float64(st.Bfree) * bs, avail: float64(st.Bavail) * bs})
+		r.disks = append(r.disks, disk{dev: f[0], fstype: f[2], mount: m, size: float64(st.Blocks) * bs, free: float64(st.Bfree) * bs, avail: float64(st.Bavail) * bs,
+			ro: len(f) > 3 && slices.Contains(strings.Split(f[3], ","), "ro")})
 	}
 	return r, nil
 }

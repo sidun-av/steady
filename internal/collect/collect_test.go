@@ -117,3 +117,125 @@ func TestDocker(t *testing.T) {
 		t.Errorf("%+v, %d calls", job, calls)
 	}
 }
+
+// What the exporters of other systems really say, shortened.
+const mac = `node_cpu_seconds_total{cpu="0",mode="idle"} 900
+node_cpu_seconds_total{cpu="0",mode="user"} 100
+node_boot_time_seconds 1.798500122371002e+09
+node_load1 2.5
+node_memory_active_bytes 4.0e+09
+node_memory_compressed_bytes 6e+09
+node_memory_free_bytes 2e+08
+node_memory_inactive_bytes 3.9e+09
+node_memory_internal_bytes 5e+09
+node_memory_purgeable_bytes 1e+09
+node_memory_total_bytes 1.6e+10
+node_memory_wired_bytes 2e+09
+node_thermal_temperature_celsius{sensor="PMU tdie1"} 51
+node_thermal_temperature_celsius{sensor="PMU tcal"} 77
+node_thermal_temperature_celsius{sensor="NAND CH0 temp"} 38
+node_network_receive_bytes_total{device="en1"} 1.28e+11
+node_network_receive_bytes_total{device="lo0"} 1.31e+13
+node_network_receive_bytes_total{device="utun4"} 1.31e+13
+node_filesystem_size_bytes{device="/dev/disk3s1s1",device_error="",fstype="apfs",mountpoint="/"} 2.45e+11
+node_filesystem_free_bytes{device="/dev/disk3s1s1",device_error="",fstype="apfs",mountpoint="/"} 4.9e+10
+node_filesystem_avail_bytes{device="/dev/disk3s1s1",device_error="",fstype="apfs",mountpoint="/"} 4.9e+10
+node_filesystem_readonly{device="/dev/disk3s1s1",device_error="",fstype="apfs",mountpoint="/"} 1
+node_filesystem_size_bytes{device="/dev/disk3s5",device_error="",fstype="apfs",mountpoint="/System/Volumes/Data"} 2.45e+11
+node_filesystem_size_bytes{device="/dev/disk5s1",device_error="",fstype="apfs",mountpoint="/Volumes/Backups of Mac"} 1.6e+13
+node_filesystem_size_bytes{device="/dev/disk9s1",device_error="",fstype="hfs",mountpoint="/Volumes/Installer"} 1e+08
+node_filesystem_readonly{device="/dev/disk9s1",device_error="",fstype="hfs",mountpoint="/Volumes/Installer"} 1
+node_filesystem_size_bytes{device="/dev/disk7s1",device_error="",fstype="apfs",mountpoint="/private/var/run/com.apple.security.cryptexd/mnt/x"} 1e+10
+`
+
+const windows = `windows_cpu_time_total{core="0,0",mode="dpc"} 26
+windows_cpu_time_total{core="0,0",mode="idle"} 600
+windows_cpu_time_total{core="0,0",mode="interrupt"} 31
+windows_cpu_time_total{core="0,0",mode="privileged"} 100
+windows_cpu_time_total{core="0,0",mode="user"} 300
+windows_logical_disk_free_bytes{volume="C:"} 1.5e+11
+windows_logical_disk_free_bytes{volume="D:"} 0
+windows_logical_disk_free_bytes{volume="HarddiskVolume1"} 1e+07
+windows_logical_disk_info{disk="",filesystem="UDF",serial_number="1",type="cdrom",volume="D:",volume_name=""} 1
+windows_logical_disk_size_bytes{volume="C:"} 2.5e+11
+windows_logical_disk_size_bytes{volume="D:"} 4e+09
+windows_logical_disk_size_bytes{volume="HarddiskVolume1"} 2.05520896e+08
+windows_memory_available_bytes 2e+09
+windows_memory_physical_total_bytes 8e+09
+windows_net_bytes_received_total{nic="Intel[R] Wi-Fi 6 AX201 160MHz"} 1.3e+10
+windows_net_bytes_sent_total{nic="Intel[R] Wi-Fi 6 AX201 160MHz"} 5.6e+09
+windows_system_boot_time_timestamp_seconds 326495
+`
+
+const bsd = `node_cpu_seconds_total{cpu="0",mode="idle"} 1
+node_cpu_temperature_celsius{cpu="0"} 44
+node_memory_size_bytes 1000
+node_memory_free_bytes 100
+node_memory_inactive_bytes 200
+node_filesystem_size_bytes{device="zroot/ROOT/default",fstype="zfs",mountpoint="/"} 100
+node_filesystem_free_bytes{device="zroot/ROOT/default",fstype="zfs",mountpoint="/"} 70
+node_filesystem_avail_bytes{device="zroot/ROOT/default",fstype="zfs",mountpoint="/"} 70
+`
+
+func TestOtherSystems(t *testing.T) {
+	now := time.Unix(1_798_650_000, 0)
+	for _, x := range []struct {
+		name, text, net string
+		mem, temp, disk float64
+		boot            int64
+	}{
+		{"macOS", mac, "en1", 75, 51, 80, 1798500122},
+		{"Windows", windows, "Intel[R] Wi-Fi 6 AX201 160MHz", 75, 0, 40, 1_798_650_000 - 326495},
+		{"FreeBSD", bsd, "", 70, 44, 30, 0},
+	} {
+		r, err := parseExporter(strings.NewReader(x.text), now)
+		if err != nil {
+			t.Fatal(x.name, err)
+		}
+		s := sample(r, nil, busiest(r.net), nil)
+		temp := 0.0
+		if s.Temp != nil {
+			temp = *s.Temp
+		}
+		if math.Abs(s.Mem()-x.mem) > 0.01 || temp != x.temp || s.Net != x.net || s.Boot != x.boot {
+			t.Errorf("%s: memory %.1f, %.0f °C, %q, boot %d", x.name, s.Mem(), temp, s.Net, s.Boot)
+		}
+		if len(s.Disks) != 1 || math.Abs(s.Disks[0].Pct-x.disk) > 0.01 {
+			t.Errorf("%s: %+v", x.name, s.Disks)
+		}
+	}
+	r, _ := parseExporter(strings.NewReader(windows), now)
+	if r.idle != 600 || r.total != 1000 {
+		t.Errorf("idle %v of %v", r.idle, r.total)
+	}
+}
+
+// An exporter refuses a request that names a collector it does not have.
+func TestTheRightCollectorsAreFound(t *testing.T) {
+	for _, x := range []struct{ has, text string }{
+		{"cpu meminfo netdev loadavg filesystem hwmon stat", fmt.Sprintf(metrics, 1, 1, 1)},
+		{"cpu meminfo netdev loadavg filesystem thermal boottime", mac},
+		{"cpu memory net logical_disk system", windows},
+		{"cpu meminfo", bsd},
+	} {
+		asked := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			asked++
+			for _, c := range r.URL.Query()["collect[]"] {
+				if !strings.Contains(" "+x.has+" ", " "+c+" ") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+			}
+			fmt.Fprint(w, x.text)
+		}))
+		e := &exporter{url: srv.URL, client: srv.Client()}
+		_, err := e.read(context.Background())
+		before := asked
+		_, err2 := e.read(context.Background())
+		srv.Close()
+		if err != nil || err2 != nil || asked != before+1 {
+			t.Errorf("%s: %v, %v, asked %d times, then %d", x.has, err, err2, before, asked-before)
+		}
+	}
+}

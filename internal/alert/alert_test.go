@@ -220,8 +220,10 @@ func TestCertificateIsToldOncePerThreshold(t *testing.T) {
 	day := func(d int) {
 		r.w.down("")
 		r.w.list[0].Cert, r.w.list[0].Host = &d, "x.com"
-		r.clock = r.clock.Add(time.Hour)
-		r.look(context.Background())
+		for range 2 { // seen, and told once every host had its turn
+			r.clock = r.clock.Add(time.Hour)
+			r.look(context.Background())
+		}
 	}
 	for d := 30; d > 0; d-- {
 		day(d)
@@ -358,5 +360,108 @@ func TestSlowInternetIsNamed(t *testing.T) {
 		if s := w.title(e); s != want[1] {
 			t.Error(s)
 		}
+	}
+}
+
+func (f *fakeTG) sent() (n int) {
+	for _, c := range f.calls {
+		if c == "sendRichMessage" {
+			n++
+		}
+	}
+	return
+}
+
+// An edit makes no sound: one forgotten service must not hide all that fails
+// after it.
+func TestALaterFailureIsAMessageOfItsOwn(t *testing.T) {
+	r := setup(t, "en")
+	r.run(time.Hour, "f")
+	r.run(20*time.Second, "af")
+	r.run(time.Minute, "abf")
+	if n := len(r.f.calls); r.f.sent() != 2 || r.f.calls[n-1] != "sendRichMessage" || r.f.bodies[n-1]["disable_notification"] != false || !strings.Contains(r.f.html(n-1), "3 services are not responding") {
+		t.Fatalf("%v", r.f.calls)
+	}
+	// a blip meanwhile is not told
+	r.run(10*time.Minute, "abf")
+	r.run(20*time.Second, "abcf")
+	r.run(10*time.Minute, "abf")
+	if r.f.sent() != 2 {
+		t.Errorf("a blip: %v", r.f.calls)
+	}
+	// but it must not hide what comes right after it, the same service or another
+	r.run(20*time.Second, "abcf")
+	r.run(90*time.Second, "abf")
+	r.run(time.Minute, "abcf")
+	if r.f.sent() != 3 {
+		t.Errorf("after a blip: %v", r.f.calls)
+	}
+	r.run(6*time.Minute, "abcf")
+	r.run(20*time.Second, "abcdf")
+	r.run(90*time.Second, "abcf")
+	r.run(time.Minute, "abcef")
+	if r.f.sent() != 4 {
+		t.Errorf("another after a blip: %v", r.f.calls)
+	}
+	r.run(10*time.Minute, "abf")
+	// what worked for a while and fails again is news too
+	r.run(10*time.Minute, "bf")
+	r.run(time.Minute, "abf")
+	if r.f.sent() != 5 {
+		t.Errorf("again: %v", r.f.calls)
+	}
+	r.run(3*time.Minute, "")
+	if r.st.Event != nil || r.f.sent() != 5 {
+		t.Errorf("the end: %v", r.f.calls)
+	}
+}
+
+func TestTheReasonIsTold(t *testing.T) {
+	for _, x := range []struct{ kind, why, down, up string }{
+		{"push", "reported a failure: no handshake", "x: сообщает о сбое", "x: снова в порядке"},
+		{"push", "no report in time", "x: нет отчёта", "x: отчёт пришёл"},
+		{"disk", "91 % full", "x: диск почти заполнен", "x: место снова есть"},
+		{"disk", "can only be read", "x: диск только для чтения", "x: на диск снова можно писать"},
+		{"disk", "not mounted", "x: диск пропал", "x: диск снова на месте"},
+		{"speed", "120 Mbit/s", "x: ниже нормы", "x: снова в норме"},
+		{"speed", "download: no answer in time", "x: не измеряется", "x: снова измеряется"},
+		{"http", "status <502>", "x не отвечает", "x снова работает"},
+	} {
+		h := &Hit{Name: "x", Kind: x.kind, Why: x.why}
+		e, w := &Event{Hits: map[string]*Hit{"x": h}}, languages["ru"]
+		rich, _ := w.event(e)
+		if s := w.title(e); s != x.down || !strings.Contains(rich, " · "+strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(x.why)) {
+			t.Error(s, rich)
+		}
+		h.Up = time.Now()
+		if s := w.title(e); s != x.up {
+			t.Error(s)
+		}
+	}
+}
+
+func TestWhatMayBeOffIsNotTold(t *testing.T) {
+	r := setup(t, "en")
+	r.w.down("b")
+	r.w.list[1].Optional = true
+	for range 60 {
+		r.clock = r.clock.Add(lookEvery)
+		r.look(context.Background())
+	}
+	if len(r.f.calls) != 0 || len(r.Events()) != 0 || !r.Alive() {
+		t.Error(r.f.calls)
+	}
+}
+
+func TestARestartKeepsTheReason(t *testing.T) {
+	r := setup(t, "en")
+	r.w.down("a")
+	for _, why := range []string{"status 502", ""} {
+		r.w.list[0].Error = why
+		r.clock = r.clock.Add(time.Minute)
+		r.look(context.Background())
+	}
+	if h := r.st.Event.Hits["a"]; h.Why != "status 502" {
+		t.Errorf("%+v", h)
 	}
 }

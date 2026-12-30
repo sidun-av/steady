@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sidun-av/steady/internal/check"
@@ -25,6 +29,8 @@ const (
 	longEvent  = 5 * time.Minute  // the end of a longer one is a message of its own
 	keep       = 200              // events remembered
 	retryAfter = 15 * time.Second // after a message that did not go out
+	late       = 5 * time.Minute  // what fails so long after the last message is news: a message of its own
+	stuck      = 5 * time.Minute  // without a look: something hangs
 	appear     = time.Minute      // after a start some checks are not there yet: a disk waits for its machine
 )
 
@@ -34,6 +40,7 @@ type Hit struct {
 	Kind string    `json:"kind"`
 	Down time.Time `json:"down"`
 	Up   time.Time `json:"up"` // zero while it is down
+	Why  string    `json:"why,omitempty"`
 }
 
 // Event is one outage, from the first failure to the last recovery.
@@ -48,6 +55,12 @@ type Event struct {
 	Shown  string          `json:"shown,omitempty"` // what the message shows now
 	Late   bool            `json:"late,omitempty"`  // everything was back before the first message could go out
 	Ended  bool            `json:"ended"`
+	News   time.Time       `json:"news,omitzero"`  // when a message last made a sound
+	Again  time.Time       `json:"again,omitzero"` // since when something that failed late is down: it waits for a message of its own
+
+	MailID   string `json:"mail_id,omitempty"` // of the first letter: the others belong to it
+	Mailed   bool   `json:"mailed,omitempty"`  // the beginning is in the queue, or told
+	MailedUp bool   `json:"mailed_up,omitempty"`
 }
 
 func (e *Event) down() int {
@@ -66,6 +79,9 @@ type state struct {
 	Log   []*Event       `json:"log"` // ended, newest last
 	Muted time.Time      `json:"muted"`
 	Certs map[string]int `json:"certs"` // host → the threshold already told
+
+	Mail      []letter       `json:"mail,omitempty"` // still has to go out, oldest first
+	MailCerts map[string]int `json:"mail_certs,omitempty"`
 }
 
 // Checks is what the engine needs from the checks.
@@ -84,14 +100,18 @@ type Engine struct {
 	list    []check.Status
 	checks  Checks
 	tg      *Telegram // nil: none
+	mail    *Mail     // nil: none
+	sending string    // the letter on its way
 	webhook string
 	url     string
 	actions config.Actions
 	w       words
 	now     func() time.Time
 	client  *http.Client
-	retry   time.Time // nothing is sent before: the last try failed
-	started time.Time // the first look
+	retry   time.Time    // nothing is sent before: the last try failed
+	started time.Time    // the first look
+	expires [2]time.Time // since when Telegram and the mail have certificates to tell of
+	looked  atomic.Int64 // unix seconds of the last look that came to its end
 
 	viewMu sync.Mutex // the page must not wait for Telegram
 	view   []*Event
@@ -100,7 +120,7 @@ type Engine struct {
 // New prepares the engine from the config.
 func New(c *config.Config, checks Checks) *Engine {
 	e := &Engine{file: filepath.Join(c.DataDir, "events.json"), checks: checks, webhook: c.Webhook, url: c.URL, actions: c.Actions,
-		w: languages[c.Language], now: time.Now, client: &http.Client{Timeout: 20 * time.Second}}
+		mail: newMail(c.Email), w: languages[c.Language], now: time.Now, client: &http.Client{Timeout: 20 * time.Second}}
 	if c.Telegram.Token != "" {
 		chat, _ := strconv.ParseInt(c.Telegram.Chat, 10, 64) // checked by config
 		e.tg = &Telegram{API: "https://api.telegram.org", Token: c.Telegram.Token, Chat: chat, Client: &http.Client{Timeout: 70 * time.Second}}
@@ -119,6 +139,9 @@ func (b *Engine) Run(ctx context.Context) {
 	if b.tg != nil {
 		go b.listen(ctx)
 	}
+	if b.mail != nil {
+		go b.post(ctx)
+	}
 	t := time.NewTicker(lookEvery)
 	defer t.Stop()
 	for {
@@ -132,17 +155,23 @@ func (b *Engine) Run(ctx context.Context) {
 }
 
 func (b *Engine) look(ctx context.Context) {
-	list := b.checks.List()
+	// what may be off and is off is not there: nobody has to hear of it
+	list := slices.DeleteFunc(b.checks.List(), check.Status.Off)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	defer func() { b.looked.Store(time.Now().Unix()) }()
 	b.list = list
 	b.step(list)
+	b.letters()
 	b.publish()
 	if b.now().After(b.retry) {
 		b.sync(ctx)
 	}
 	b.save()
 }
+
+// Alive says that the checks are still being looked at.
+func (b *Engine) Alive() bool { return time.Since(time.Unix(b.looked.Load(), 0)) < stuck }
 
 // step moves the event on. It only changes the state; sync tells the world.
 func (b *Engine) step(list []check.Status) {
@@ -162,10 +191,14 @@ func (b *Engine) step(list []check.Status) {
 				e = &Event{Start: now, Hits: map[string]*Hit{}}
 				b.st.Event = e
 			}
-			if h := e.Hits[m.Name]; h == nil {
-				e.Hits[m.Name] = &Hit{Name: m.Name, Kind: m.Kind, Down: now}
-			} else {
-				h.Up = time.Time{}
+			h := e.Hits[m.Name]
+			if h == nil || !h.Up.IsZero() && now.Sub(h.Up) > late { // not one that comes and goes
+				h = &Hit{Name: m.Name, Kind: m.Kind, Down: now}
+				e.Hits[m.Name] = h
+			}
+			h.Up = time.Time{}
+			if m.Error != "" { // after a restart it is not known at once
+				h.Why = m.Error
 			}
 		} else if e != nil {
 			if h := e.Hits[m.Name]; h != nil && h.Up.IsZero() {
@@ -192,6 +225,24 @@ func (b *Engine) step(list []check.Status) {
 			return
 		}
 		e.Told = now.Sub(e.Start) >= settle
+	}
+	if e.Told && e.News.IsZero() {
+		e.News = now
+	}
+	// an edit makes no sound: something that has been down for days must not
+	// hide the next failure
+	fresh := false
+	for _, h := range e.Hits {
+		fresh = fresh || e.Told && h.Up.IsZero() && h.Down.Sub(e.News) > late
+	}
+	switch {
+	case !fresh:
+		e.Again = time.Time{} // nothing, or a blip
+	case e.Again.IsZero():
+		e.Again = now
+	case now.Sub(e.Again) >= settle:
+		e.MsgID, e.Shown, e.Hook, e.Mailed = 0, "", false, false
+		e.News, e.Again = now, time.Time{}
 	}
 	if !e.LastUp.IsZero() && now.Sub(e.LastUp) >= calm {
 		e.Ended = true
@@ -276,6 +327,7 @@ func (b *Engine) show(ctx context.Context, e *Event) bool {
 func (b *Engine) hook(ctx context.Context, e *Event) error {
 	type svc struct {
 		Name string     `json:"name"`
+		Why  string     `json:"why,omitempty"`
 		Down time.Time  `json:"down"`
 		Up   *time.Time `json:"up,omitempty"`
 	}
@@ -289,7 +341,7 @@ func (b *Engine) hook(ctx context.Context, e *Event) error {
 		msg.Event = "up"
 	}
 	for _, h := range e.Sorted() {
-		x := svc{Name: h.Name, Down: h.Down}
+		x := svc{Name: h.Name, Why: h.Why, Down: h.Down}
 		if !h.Up.IsZero() {
 			x.Up = &h.Up
 		}
@@ -319,11 +371,10 @@ func (b *Engine) request(ctx context.Context, method, url string, head map[strin
 	return nil
 }
 
-// certs warns about a certificate three times: 21, 14 and 7 days before.
-func (b *Engine) certs(ctx context.Context) {
-	if b.st.Certs == nil {
-		b.st.Certs = map[string]int{}
-	}
+// expiring are the certificates to warn about, by the days they are still good
+// for: three times, 21, 14 and 7 days before. told is what was said already;
+// the answer has the new threshold of every host.
+func (b *Engine) expiring(told map[string]int) map[int]map[string]int {
 	lowest := map[string]int{}
 	for _, m := range b.list {
 		if m.Cert == nil {
@@ -333,8 +384,7 @@ func (b *Engine) certs(ctx context.Context) {
 			lowest[m.Host] = *m.Cert
 		}
 	}
-	at := map[int][]string{} // days left → hosts: often one certificate for all of them
-	level := map[string]int{}
+	at := map[int]map[string]int{} // often one certificate for many hosts
 	for h, d := range lowest {
 		l := 0
 		for _, t := range []int{21, 14, 7} {
@@ -343,25 +393,74 @@ func (b *Engine) certs(ctx context.Context) {
 			}
 		}
 		if l == 0 {
-			delete(b.st.Certs, h)
+			delete(told, h)
 			continue
 		}
-		if told := b.st.Certs[h]; told == 0 || l < told {
-			at[d] = append(at[d], h)
-			level[h] = l
+		if x := told[h]; x == 0 || l < x {
+			if at[d] == nil {
+				at[d] = map[string]int{}
+			}
+			at[d][h] = l
 		}
 	}
-	for d, hosts := range at {
-		rich, plain := b.w.cert(d, hosts)
+	return at
+}
+
+// together waits until every host had its turn: they are asked one by one, and
+// one certificate for all of them is one message.
+func (b *Engine) together(at map[int]map[string]int, since *time.Time) map[int]map[string]int {
+	switch now := b.now(); {
+	case len(at) == 0:
+		*since = time.Time{}
+	case since.IsZero():
+		*since = now
+	case now.Sub(*since) >= late:
+		return at
+	}
+	return nil
+}
+
+func hostsOf(m map[string]int) []string { return slices.Sorted(maps.Keys(m)) }
+
+func (b *Engine) certs(ctx context.Context) {
+	if b.st.Certs == nil {
+		b.st.Certs = map[string]int{}
+	}
+	for d, hosts := range b.together(b.expiring(b.st.Certs), &b.expires[0]) {
+		rich, plain := b.w.cert(d, hostsOf(hosts))
 		if _, err := b.tg.send(ctx, rich, plain, nil, b.quiet()); err != nil {
 			log.Printf("telegram: %v", err)
 			b.retry = b.now().Add(retryAfter)
 			continue
 		}
-		for _, h := range hosts {
-			b.st.Certs[h] = level[h]
+		for h, l := range hosts {
+			b.st.Certs[h] = l
 		}
 	}
+}
+
+// Test sends one message through everything that is set up and says how it
+// went.
+func (b *Engine) Test(ctx context.Context) error {
+	var errs []error
+	tell := func(what string, err error) {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", what, err))
+			return
+		}
+		fmt.Printf("%s: sent\n", what)
+	}
+	if b.tg != nil {
+		_, err := b.tg.send(ctx, "<h3>"+b.w.test+"</h3><p>"+b.w.testSub+"</p>", "<b>"+b.w.test+"</b>\n"+b.w.testSub, nil, false)
+		tell("telegram", err)
+	}
+	if b.mail != nil {
+		tell("email", b.mail.send(ctx, letter{ID: b.mail.id(), At: b.now(), Subject: b.w.test, HTML: page(b.w.test, "", b.w.testSub, "", b.w.panel, b.url), Text: b.w.testSub}))
+	}
+	if b.tg == nil && b.mail == nil {
+		return errors.New("neither telegram nor email is set up")
+	}
+	return errors.Join(errs...)
 }
 
 // publish copies the events for the page.

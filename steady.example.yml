@@ -10,6 +10,9 @@ hosts:
     # disks: [/, /mnt/media]      # all real disks by default
   - name: NAS
     node_exporter: http://nas.internal:9100
+  - name: Laptop
+    node_exporter: http://laptop.internal:9182   # windows_exporter
+    optional: true              # it may be off
 
 # Where the graphs turn yellow and red.
 limits:
@@ -47,6 +50,10 @@ checks:
   - name: Router
     group: Network
     tcp: 192.168.1.1:443
+  - name: TV
+    group: Network
+    ping: 192.168.1.20
+    optional: true              # no message when it is off
   - name: DNS
     group: Network
     dns: example.com
@@ -69,5 +76,10 @@ actions:
 telegram:
   token: ${TELEGRAM_TOKEN}
   chat: ${TELEGRAM_CHAT}
+# email:                                     # beside Telegram or instead of it
+#   server: smtp.gmail.com:587
+#   user: you@gmail.com
+#   password: ${SMTP_PASSWORD}               # Gmail: an app password
+#   to: you@gmail.com
 # webhook: https://example.com/hook          # gets every message as JSON
 # heartbeat: https://hc-ping.com/<uuid>      # somebody outside who notices when this machine is off

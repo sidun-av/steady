@@ -3,6 +3,7 @@ package collect
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,11 +40,14 @@ type Disk struct {
 	Size  float64 `json:"size"`
 	Used  float64 `json:"used"`
 	Pct   float64 `json:"pct"` // the way df counts it: without what is kept for root
+	// ReadOnly is what Linux makes of a disk with errors.
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 type disk struct {
 	dev, fstype, mount string
 	size, free, avail  float64
+	ro                 bool
 }
 
 // reading is what a machine tells at one moment, before any arithmetic.
@@ -66,10 +70,10 @@ type temp struct {
 const maxGap = 40 * time.Second // a rate over a longer gap is not "now"
 
 func virtual(dev string) bool {
-	if dev == "lo" {
+	if dev == "lo" || dev == "lo0" {
 		return true
 	}
-	for _, p := range []string{"veth", "docker", "br-", "tap", "fwbr", "fwpr", "fwln", "vnet", "virbr", "cni", "flannel", "cali", "ifb", "dummy"} {
+	for _, p := range []string{"utun", "awdl", "llw", "anpi", "gif", "stf", "bridge", "Loopback", "isatap", "Teredo", "veth", "docker", "br-", "tap", "fwbr", "fwpr", "fwln", "vnet", "virbr", "cni", "flannel", "cali", "ifb", "dummy"} {
 		if strings.HasPrefix(dev, p) {
 			return true
 		}
@@ -88,7 +92,12 @@ func busiest(net map[string][2]float64) string {
 }
 
 var realFS = map[string]bool{"ext2": true, "ext3": true, "ext4": true, "xfs": true, "btrfs": true, "zfs": true, "f2fs": true,
-	"ntfs": true, "ntfs3": true, "exfat": true, "fuseblk": true, "nfs": true, "nfs4": true, "cifs": true, "smb3": true, "apfs": true, "bcachefs": true}
+	"ntfs": true, "ntfs3": true, "exfat": true, "fuseblk": true, "nfs": true, "nfs4": true, "cifs": true, "smb3": true, "apfs": true, "hfs": true, "ufs": true, "bcachefs": true}
+
+// notDisks are parts of a disk or of the system: the volumes that macOS keeps
+// beside the one people use, backups, which fill their disk on purpose, and the
+// partitions of Windows without a letter.
+var notDisks = []string{"/boot", "/System/Volumes/", "/private/var/", "/Volumes/Recovery", "/Volumes/.timemachine", "/Volumes/Backups of ", "HarddiskVolume"}
 
 // pick keeps the wanted disks: the named ones, or every real one once.
 func pick(ds []disk, want []string) []Disk {
@@ -106,7 +115,10 @@ func pick(ds []disk, want []string) []Disk {
 	}
 	byDev := map[string]disk{}
 	for _, d := range ds {
-		if !realFS[d.fstype] || d.size == 0 || strings.HasPrefix(d.mount, "/boot") {
+		if !realFS[d.fstype] || d.size == 0 || slices.ContainsFunc(notDisks, func(p string) bool { return strings.HasPrefix(d.mount, p) }) {
+			continue
+		}
+		if d.ro && strings.HasPrefix(d.mount, "/Volumes/") { // the image of an installer
 			continue
 		}
 		if old, ok := byDev[d.dev]; !ok || len(d.mount) < len(old.mount) {
@@ -126,7 +138,7 @@ func (d disk) public() Disk {
 	if used+d.avail > 0 {
 		p = 100 * used / (used + d.avail)
 	}
-	return Disk{Mount: d.mount, Size: d.size, Used: used, Pct: p}
+	return Disk{Mount: d.mount, Size: d.size, Used: used, Pct: p, ReadOnly: d.ro}
 }
 
 func hotter(cur *float64, v float64) *float64 {

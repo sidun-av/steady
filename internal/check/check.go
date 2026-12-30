@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,8 +25,21 @@ const (
 	selfEvery  = 10 * time.Second // machines, disks, containers: no request needed
 	kickEvery  = time.Minute
 	days       = 90
+	forget     = 7 * 24 * time.Hour // a disk gone for so long was taken out on purpose
+	settled    = 24 * time.Hour     // a disk seen so long belongs to the machine: it is missed when it is gone
+	grace      = 5 * time.Minute    // after a start: the reports of the meantime were not heard
 	hours      = 25
 )
+
+// What the alerts tell apart by the text of an error.
+const (
+	Reported = "reported a failure"
+	Full     = "full"
+	ReadOnly = "can only be read"
+	Mbit     = "Mbit/s"
+)
+
+const notMounted = "not mounted"
 
 // Slot is how long a check was up and down within an hour or a day.
 type Slot struct {
@@ -38,12 +52,24 @@ type Slot struct {
 type record struct {
 	Known bool      `json:"known"`
 	Up    bool      `json:"up"`
-	Since time.Time `json:"since"` // of the present state
-	Last  time.Time `json:"last"`  // look
-	Push  time.Time `json:"push"`  // last report of a push check; at first: when it was added
-	Bad   bool      `json:"bad"`   // the last report said "down"
+	Since time.Time `json:"since"`         // of the present state
+	Last  time.Time `json:"last"`          // look
+	Push  time.Time `json:"push"`          // last report of a push check; at first: when it was added
+	Bad   bool      `json:"bad,omitempty"` // of version 0.2: the last report said "down"
+	Bads  int       `json:"bads"`          // so many reports in a row said "down"
+	Why   string    `json:"why,omitempty"` // what the last of them said
+	Disk  *mount    `json:"disk,omitempty"`
 	Hours []Slot    `json:"hours"`
 	Days  []Slot    `json:"days"`
+}
+
+// mount is the disk a check watches, remembered to notice that it is gone.
+type mount struct {
+	Host     string    `json:"host"`
+	Path     string    `json:"path"`
+	First    time.Time `json:"first"`
+	Writable bool      `json:"writable"`
+	Forgot   bool      `json:"forgot,omitempty"`
 }
 
 type item struct {
@@ -57,6 +83,7 @@ type item struct {
 
 	rec   record
 	fails int
+	away  bool
 	ms    float64
 	err   string
 	cert  int
@@ -73,6 +100,8 @@ type Status struct {
 	Action   string  `json:"-"`
 	Known    bool    `json:"known"`
 	Up       bool    `json:"up"`
+	Optional bool    `json:"optional,omitempty"` // it may be off
+	Away     bool    `json:"-"`                  // it belongs to a machine that is off
 	Since    int64   `json:"since"`
 	Last     int64   `json:"last"`
 	Ms       float64 `json:"ms"`
@@ -83,6 +112,9 @@ type Status struct {
 	Days     []Slot  `json:"days"`
 }
 
+// Off says that it does not answer and that this is all right.
+func (s Status) Off() bool { return s.Away || s.Optional && s.Known && !s.Up }
+
 // Runner runs all the checks.
 type Runner struct {
 	mu     sync.Mutex
@@ -90,6 +122,7 @@ type Runner struct {
 	store  *store.Store
 	file   string
 	now    func() time.Time
+	began  time.Time
 	kicked time.Time
 	slots  chan struct{}
 	gone   map[string]record // checks no longer in the config, kept for a while
@@ -111,25 +144,27 @@ func New(c *config.Config, hosts []*collect.Host, st *store.Store, own ...Own) *
 		case "container":
 			it.every, it.ask = selfEvery, func(context.Context) result { return container(hosts, k.Container) }
 		case "push":
-			it.every, it.retry = selfEvery, 0
+			it.every = selfEvery
 		default:
 			it.ask = func(ctx context.Context) result { return ask(ctx, k) }
 		}
 		r.add(it)
 	}
 	for _, h := range hosts {
-		r.add(&item{cfg: config.Check{Name: h.Name, Group: "Machines"}, kind: "host", every: selfEvery, ask: func(context.Context) result {
+		r.add(&item{cfg: config.Check{Name: h.Name, Group: "Machines", Optional: h.Get().Optional}, kind: "host", every: selfEvery, ask: func(context.Context) result {
 			s := h.Get()
-			return result{ok: s.Up, err: s.Error, cert: noCert}
+			return result{ok: s.Up, unknown: s.Up && s.Now == nil, err: s.Error, cert: noCert}
 		}})
 		if v := c.Alerts.Temp; v != nil && *v > 0 {
 			r.add(&item{cfg: config.Check{Name: h.Name + " temperature", Group: "Machines"}, kind: "temperature", every: selfEvery, ask: func(context.Context) result {
-				return result{ok: !h.TooHot(*v), unknown: !h.Get().Up, err: fmt.Sprintf("over %.0f °C", *v), cert: noCert}
+				hot, known := h.TooHot(*v)
+				return result{ok: !hot, unknown: !known || !h.Get().Up, away: h.Get().Off(), err: fmt.Sprintf("over %.0f °C", *v), cert: noCert}
 			}})
 		}
 		if v := c.Alerts.Memory; v != nil && *v > 0 {
 			r.add(&item{cfg: config.Check{Name: h.Name + " memory", Group: "Machines"}, kind: "memory", every: selfEvery, ask: func(context.Context) result {
-				return result{ok: !h.TooFull(*v), unknown: !h.Get().Up, err: fmt.Sprintf("over %.0f %%", *v), cert: noCert}
+				full, known := h.TooFull(*v)
+				return result{ok: !full, unknown: !known || !h.Get().Up, away: h.Get().Off(), err: fmt.Sprintf("over %.0f %%", *v), cert: noCert}
 			}})
 		}
 	}
@@ -139,7 +174,11 @@ func New(c *config.Config, hosts []*collect.Host, st *store.Store, own ...Own) *
 			return result{ok: ok, unknown: !known, err: why, cert: noCert}
 		}})
 	}
+	r.began = r.now()
 	r.load()
+	if v := c.Alerts.Disk; v != nil && *v > 0 {
+		r.expectDisks(hosts, *v)
+	}
 	return r
 }
 
@@ -150,15 +189,15 @@ func (r *Runner) add(it *item) {
 }
 
 func container(hosts []*collect.Host, name string) result {
-	r := result{cert: noCert, unknown: true}
+	r := result{cert: noCert}
 	for _, h := range hosts {
 		c, found, known := h.Container(name)
 		if !known {
+			r.unknown = r.unknown || h.HasDocker() // it may be there
 			continue
 		}
-		r.unknown = false
 		if found {
-			r.ok = c.Up()
+			r.unknown, r.ok = false, c.Up()
 			if !r.ok {
 				r.err = c.State
 				if c.State == "running" {
@@ -173,8 +212,8 @@ func container(hosts []*collect.Host, name string) result {
 }
 
 // AddDisk is called when a machine shows a disk not seen before.
-func (r *Runner) addDisk(ctx context.Context, h *collect.Host, mount string, limit float64) {
-	name := h.Name + " " + mount
+func (r *Runner) addDisk(ctx context.Context, h *collect.Host, path string, limit float64) {
+	name := h.Name + " " + path
 	r.mu.Lock()
 	for _, it := range r.items {
 		if it.cfg.Name == name {
@@ -182,24 +221,74 @@ func (r *Runner) addDisk(ctx context.Context, h *collect.Host, mount string, lim
 			return
 		}
 	}
-	it := &item{cfg: config.Check{Name: name, Group: "Machines"}, kind: "disk", every: selfEvery, ask: func(context.Context) result {
-		s := h.Get()
-		if s.Up && s.Now != nil {
-			for _, d := range s.Now.Disks {
-				if d.Mount == mount {
-					return result{ok: d.Pct < limit, err: fmt.Sprintf("%.0f %% full", d.Pct), cert: noCert}
-				}
-			}
-		}
-		return result{unknown: true, cert: noCert}
-	}}
-	r.add(it)
+	it := r.disk(h, path, limit)
+	r.mu.Unlock()
+	go r.run(ctx, it, 0)
+}
+
+// disk makes the check of a disk; the lock is held, or nothing runs yet.
+func (r *Runner) disk(h *collect.Host, path string, limit float64) *item {
+	name := h.Name + " " + path
+	it := &item{cfg: config.Check{Name: name, Group: "Machines"}, kind: "disk", every: selfEvery, retry: 2}
 	if rec, ok := r.gone[name]; ok {
 		it.rec = rec
 		delete(r.gone, name)
 	}
-	r.mu.Unlock()
-	go r.run(ctx, it, 0)
+	if it.rec.Disk == nil {
+		it.rec.Disk = &mount{Host: h.Name, Path: path, First: r.now()}
+	}
+	wanted := h.WantsDisk(path)
+	it.ask = func(context.Context) result {
+		s := h.Get()
+		if !s.Up || s.Now == nil {
+			return result{unknown: true, away: s.Off(), cert: noCert}
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		m := *it.rec.Disk // a copy: Save may be writing the old one
+		for _, d := range s.Now.Disks {
+			if d.Mount != path {
+				continue
+			}
+			if d.ReadOnly && m.Writable {
+				return result{err: ReadOnly, cert: noCert}
+			}
+			m.Writable = !d.ReadOnly
+			if m.Forgot {
+				m.Forgot, m.First = false, r.now()
+			}
+			it.rec.Disk = &m
+			return result{ok: d.Pct < limit, err: fmt.Sprintf("%.0f %% %s", d.Pct, Full), cert: noCert}
+		}
+		if !wanted && (m.Forgot || it.rec.Known && !it.rec.Up && it.err == notMounted && r.now().Sub(it.rec.Since) > forget) {
+			m.Forgot = true
+			it.rec.Disk = &m
+			return result{unknown: true, away: true, cert: noCert}
+		}
+		return result{unknown: !wanted && r.now().Sub(m.First) < settled, err: notMounted, cert: noCert}
+	}
+	r.add(it)
+	return it
+}
+
+// expectDisks makes the checks of the disks that must be there, so that one
+// missing already at the start is noticed: those the config names, or those
+// seen before.
+func (r *Runner) expectDisks(hosts []*collect.Host, limit float64) {
+	for _, h := range hosts {
+		want := h.Disks()
+		if len(want) == 0 {
+			for _, rec := range r.gone {
+				if rec.Disk != nil && rec.Disk.Host == h.Name {
+					want = append(want, rec.Disk.Path)
+				}
+			}
+			sort.Strings(want)
+		}
+		for _, path := range want {
+			r.disk(h, path, limit)
+		}
+	}
 }
 
 // Run looks at everything until ctx ends.
@@ -234,11 +323,23 @@ func (r *Runner) Run(ctx context.Context, hosts []*collect.Host, diskLimit float
 
 func (r *Runner) run(ctx context.Context, it *item, wait time.Duration) {
 	for {
+		// between a failure and the second try nobody can hurry it: two tries
+		// at one moment are one
+		kick := it.kick
+		if r.doubted(it) {
+			kick = nil
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-it.kick:
+		case <-kick:
 		case <-time.After(wait):
+		}
+		if kick == nil {
+			select {
+			case <-it.kick:
+			default:
+			}
 		}
 		var res result
 		if it.kind == "push" {
@@ -261,14 +362,28 @@ func (r *Runner) pushed(it *item) result {
 	if it.rec.Push.IsZero() {
 		it.rec.Push = r.now()
 	}
-	res := result{cert: noCert, ok: !it.rec.Bad && r.now().Sub(it.rec.Push) <= time.Duration(it.cfg.Every)}
-	if !res.ok {
-		res.err = "no report in time"
-		if it.rec.Bad {
-			res.err = "reported a failure"
+	every := time.Duration(it.cfg.Every)
+	switch now := r.now(); {
+	case it.rec.Bads > *it.cfg.Retries, it.rec.Bads > 0 && it.rec.Known && !it.rec.Up:
+		res := result{cert: noCert, err: Reported}
+		if it.rec.Why != "" {
+			res.err += ": " + it.rec.Why
 		}
+		return res
+	case now.Sub(it.rec.Push) > every:
+		if now.Sub(r.began) <= min(every, grace) {
+			return result{cert: noCert, unknown: true}
+		}
+		return result{cert: noCert, err: "no report in time"}
 	}
-	return res
+	return result{cert: noCert, ok: true}
+}
+
+// doubted says that a check has failed, but not often enough to believe it.
+func (r *Runner) doubted(it *item) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return it.kind != "push" && it.fails > 0 && it.fails <= it.retry && (it.rec.Up || !it.rec.Known)
 }
 
 // take enters an answer and says when to ask again.
@@ -278,32 +393,39 @@ func (r *Runner) take(it *item, res result) time.Duration {
 	now := r.now()
 	if res.unknown {
 		it.rec.Last = time.Time{}
+		if it.away = res.away; it.away {
+			it.rec.Known, it.fails, it.err = false, 0, ""
+		}
 		return it.every
 	}
-	it.err, it.cert = res.err, res.cert
+	it.err, it.cert, it.away = res.err, res.cert, false
 	next := it.every
 	if res.ok {
 		it.fails, it.err, it.ms = 0, "", res.ms
 	} else {
 		it.fails++
-		if it.fails <= it.retry && (it.rec.Up || !it.rec.Known) {
+		if it.kind != "push" && it.fails <= it.retry && (it.rec.Up || !it.rec.Known) { // a push check counts reports, not looks
 			// not believed yet; what else has stopped is asked right away,
 			// so that one message can name it all
-			r.kickAll(it, now)
+			if !it.cfg.Optional {
+				r.kickAll(it, now)
+			}
 			return min(next, retryAfter)
 		}
-		next = min(next, downEvery)
+		if !it.cfg.Optional {
+			next = min(next, downEvery)
+		}
 	}
 	if !it.rec.Known || it.rec.Up != res.ok {
 		if it.rec.Known || !res.ok {
-			log.Printf("%s: %s", it.cfg.Name, map[bool]string{true: "up", false: "down: " + res.err}[res.ok])
+			log.Printf("%s: %s", it.cfg.Name, map[bool]string{true: "up", false: map[bool]string{true: "off: ", false: "down: "}[it.cfg.Optional] + res.err}[res.ok])
 		}
-		if !res.ok {
+		if !res.ok && !it.cfg.Optional {
 			r.kickAll(it, now)
 		}
 		it.rec.Known, it.rec.Up, it.rec.Since = true, res.ok, now
 	}
-	if gone := now.Sub(it.rec.Last); !it.rec.Last.IsZero() && gone > 0 {
+	if gone := now.Sub(it.rec.Last); !it.rec.Last.IsZero() && gone > 0 && (res.ok || !it.cfg.Optional) {
 		sec := min(gone, 2*it.every+time.Minute).Seconds() // steady itself was off: not known
 		it.rec.Hours = count(it.rec.Hours, now.Unix()/3600, hours, res.ok, sec)
 		it.rec.Days = count(it.rec.Days, now.Unix()/86400, days, res.ok, sec)
@@ -361,13 +483,20 @@ func share(s []Slot, from int64) float64 {
 	return up / all
 }
 
-// Push takes a report for a push check; false: there is no such token.
-func (r *Runner) Push(token string, ok bool) bool {
+// Push takes a report for a push check; false: there is no such token. why is
+// what the job says about a failure.
+func (r *Runner) Push(token string, ok bool, why string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, it := range r.items {
 		if it.cfg.Push != "" && it.cfg.Push == token {
-			it.rec.Push, it.rec.Bad = r.now(), !ok
+			it.rec.Push, it.rec.Why = r.now(), ""
+			if ok {
+				it.rec.Bads = 0
+			} else {
+				it.rec.Bads++
+				it.rec.Why = cut(strings.ToValidUTF8(strings.Join(strings.Fields(why), " "), ""))
+			}
 			select {
 			case it.kick <- struct{}{}:
 			default:
@@ -423,7 +552,7 @@ func (r *Runner) List() []Status {
 	out := make([]Status, 0, len(r.items))
 	for _, it := range r.items {
 		k := it.cfg
-		s := Status{Name: k.Name, Group: k.Group, Kind: it.kind, Action: k.Action, Known: it.rec.Known, Up: it.rec.Up, Ms: it.ms, Error: it.err,
+		s := Status{Name: k.Name, Group: k.Group, Kind: it.kind, Action: k.Action, Known: it.rec.Known, Up: it.rec.Up, Optional: k.Optional, Away: it.away, Ms: it.ms, Error: it.err,
 			Uptime1: share(it.rec.Hours, now.Unix()/3600-23), Uptime30: share(it.rec.Days, now.Unix()/86400-29),
 			Days: append([]Slot{}, it.rec.Days...)}
 		if it.rec.Known {
@@ -445,6 +574,8 @@ func (r *Runner) List() []Status {
 			}
 		case "tcp":
 			s.Target = k.TCP
+		case "ping":
+			s.Target = k.Ping
 		case "dns":
 			s.Target = k.DNS
 			if k.Server != "" {
@@ -480,12 +611,23 @@ func (r *Runner) load() {
 	}
 	for _, it := range r.items {
 		if rec, ok := m[it.cfg.Name]; ok {
+			if rec.Bad && it.cfg.Retries != nil {
+				rec.Bads = *it.cfg.Retries + 1
+			}
+			rec.Bad = false
 			it.rec = rec
 			delete(m, it.cfg.Name)
 		}
 	}
 	for n, rec := range m {
-		if r.now().Sub(rec.Last) < days*24*time.Hour {
+		last := rec.Last // zero when nothing was known at the end
+		if last.IsZero() {
+			last = rec.Since
+		}
+		if rec.Disk != nil && last.Before(rec.Disk.First) {
+			last = rec.Disk.First
+		}
+		if r.now().Sub(last) < days*24*time.Hour {
 			r.gone[n] = rec
 		}
 	}

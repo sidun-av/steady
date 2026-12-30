@@ -60,7 +60,7 @@ func ask(t *testing.T, method, url, pass string, head ...string) (int, string) {
 func TestRoutes(t *testing.T) {
 	s := server(t, "")
 	for path, want := range map[string]string{
-		"/": "<title>Steady</title>", "/assets/app.js": "use strict", "/assets/app.css": ":root", "/healthz": "ok",
+		"/": "<title>Steady</title>", "/assets/app.js": "use strict", "/assets/app.css": ":root", "/assets/manifest.webmanifest": `"standalone"`, "/assets/icon-180.png": "PNG", "/assets/icon-512.png": "PNG", "/healthz": "ok",
 		"/api/state": `"name":"Box"`, "/api/live?host=Box": "[]", "/api/history?host=Box&keys=cpu,nope&range=1h": `{"cpu":[]}`,
 		"/api/history?check=x&range=1h": `{"ms":[]}`, "/push/token1234": "true", "/api/push/token1234?status=up&msg=OK&ping=": "true",
 	} {

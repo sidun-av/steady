@@ -21,6 +21,7 @@ import (
 // about a container while docker itself is silent.
 type result struct {
 	ok, unknown bool
+	away        bool // unknown because the machine is off, and may be: no alarm about it stays
 	ms          float64
 	err         string
 	cert        int // days the certificate is still good for; noCert: none
@@ -44,6 +45,10 @@ func ask(ctx context.Context, k config.Check) result {
 		}
 	case "dns":
 		err = askDNS(ctx, k)
+	case "ping":
+		var took time.Duration
+		took, err = ping(ctx, k.Ping)
+		start = time.Now().Add(-took) // of the answer, not of the tries before it
 	}
 	r.ms = float64(time.Since(start).Microseconds()) / 1000
 	r.ok = err == nil
@@ -138,9 +143,12 @@ func short(err error) string {
 	case errors.As(err, &de):
 		return "name not found"
 	}
-	s := err.Error()
+	return cut(err.Error())
+}
+
+func cut(s string) string {
 	if r := []rune(s); len(r) > 120 {
-		s = string(r[:119]) + "…"
+		return string(r[:119]) + "…"
 	}
 	return s
 }

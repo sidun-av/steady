@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,8 @@ import (
 
 const (
 	apart = 2 * time.Minute // between a test and one asked by hand
+	kept  = 30              // tests in the list on the page
+	quiet = 24 * time.Hour  // without a single good test, before it is told
 	inRow = 3               // results below alerts.speed before it is told
 )
 
@@ -33,6 +36,12 @@ type Result struct {
 	Up     *float64 `json:"up"`
 	Ping   *float64 `json:"ping"` // ms
 	Jitter *float64 `json:"jitter"`
+}
+
+// Test is a test in the list: the failed ones are there too.
+type Test struct {
+	Result
+	Error string `json:"error,omitempty"`
 }
 
 // Series are the names of the numbers in the store, after "speed.".
@@ -50,6 +59,8 @@ type saved struct {
 	Last   *Result       `json:"last"`  // the last one with a speed
 	Error  string        `json:"error"` // of the last test
 	Recent []float64     `json:"recent"`
+	Good   time.Time     `json:"good"`  // the last download that was measured; without one: the first try
+	Tests  []Test        `json:"tests"` // the newest at the end
 }
 
 // State is what the page and other programs see.
@@ -60,6 +71,8 @@ type State struct {
 	Tried   int64   `json:"tried"` // unix ms of the last test; 0: none
 	Error   string  `json:"error"` // of the last test
 	Last    *Result `json:"last"`  // of the last test that measured a speed
+	Tests   []Test  `json:"tests"` // the newest first
+	Server  string  `json:"server"`
 }
 
 // Tester runs the tests, never two at once.
@@ -246,6 +259,10 @@ func (t *Tester) take(start time.Time, r Result, until time.Time, err error) {
 		log.Printf("speed test: %s", t.st.Error)
 	}
 	t.st.Wait = until
+	t.st.Tests = append(t.st.Tests, Test{r, t.st.Error})
+	if n := len(t.st.Tests) - kept; n > 0 {
+		t.st.Tests = t.st.Tests[n:]
+	}
 	for k, v := range r.values() {
 		if v == nil {
 			continue
@@ -261,7 +278,14 @@ func (t *Tester) take(start time.Time, r Result, until time.Time, err error) {
 	if r.Down != nil || r.Up != nil {
 		t.st.Last = &r
 	}
+	if t.st.Good.IsZero() {
+		t.st.Good = start
+		if l := t.st.Last; l != nil && l.Down != nil {
+			t.st.Good = time.UnixMilli(l.At)
+		}
+	}
 	if r.Down != nil {
+		t.st.Good = start
 		t.st.Recent = append(t.st.Recent, *r.Down)
 		if n := len(t.st.Recent) - inRow; n > 0 {
 			t.st.Recent = t.st.Recent[n:]
@@ -276,7 +300,11 @@ func (t *Tester) take(start time.Time, r Result, until time.Time, err error) {
 func (t *Tester) State() State {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := State{Every: int64(time.Duration(t.cfg.Every) / time.Second), Running: t.running, Error: t.st.Error}
+	s := State{Every: int64(time.Duration(t.cfg.Every) / time.Second), Running: t.running, Error: t.st.Error, Tests: slices.Clone(t.st.Tests)}
+	slices.Reverse(s.Tests)
+	if u, err := url.Parse(t.cfg.Download); err == nil {
+		s.Server = u.Hostname()
+	}
 	if !t.next.IsZero() {
 		s.Next = t.next.UnixMilli()
 	}
@@ -291,10 +319,14 @@ func (t *Tester) State() State {
 }
 
 // Check is the check of alerts.speed: down after three downloads in a row below
-// it, up with the first one that is not. A test that failed says nothing.
+// it, up with the first one that is not. A test that failed says nothing, but
+// a day of nothing else does.
 func (t *Tester) Check() (ok, known bool, why string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if g := t.st.Good; !g.IsZero() && t.st.Error != "" && t.now().Sub(g) > max(quiet, 3*time.Duration(t.cfg.Every)) {
+		return false, true, t.st.Error
+	}
 	n := len(t.st.Recent)
 	if n == 0 {
 		return false, false, ""
@@ -302,5 +334,5 @@ func (t *Tester) Check() (ok, known bool, why string) {
 	if n < inRow || slices.Max(t.st.Recent) >= t.limit {
 		return true, true, ""
 	}
-	return false, true, fmt.Sprintf("%.0f Mbit/s", t.st.Recent[n-1]/1e6)
+	return false, true, fmt.Sprintf("%.0f "+check.Mbit, t.st.Recent[n-1]/1e6)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,7 +50,7 @@ type Host struct {
 func NewHost(c config.Host, st *store.Store) *Host {
 	h := &Host{Name: c.Name, cfg: c, store: st, dev: c.Network, started: time.Now(), wake: make(chan struct{}, 1)}
 	if c.NodeExporter != "" {
-		h.src = &exporter{c.NodeExporter, &http.Client{Timeout: 4 * time.Second}}
+		h.src = &exporter{url: c.NodeExporter, client: &http.Client{Timeout: 4 * time.Second}}
 	} else {
 		h.src = newLocal()
 	}
@@ -74,7 +75,7 @@ func (h *Host) Run(ctx context.Context) {
 			}
 			h.err = err
 		} else {
-			if h.dev == "" {
+			if _, there := r.net[h.dev]; !there && h.cfg.Network == "" { // at first, or a cable instead of Wi-Fi
 				h.dev = busiest(r.net)
 			}
 			s := sample(r, prev, h.dev, h.cfg.Disks)
@@ -164,12 +165,16 @@ func (h *Host) runDocker(ctx context.Context) {
 type State struct {
 	Name       string      `json:"name"`
 	Up         bool        `json:"up"`
+	Optional   bool        `json:"optional,omitempty"` // it may be off
 	Error      string      `json:"error,omitempty"`
 	Now        *Sample     `json:"now"`
 	Docker     bool        `json:"docker"`
 	DockerUp   bool        `json:"dockerUp"`
 	Containers []Container `json:"containers"`
 }
+
+// Off says that the machine does not answer and that this is all right.
+func (s State) Off() bool { return s.Optional && !s.Up }
 
 // Get returns the state. A minute of silence is needed to call the machine
 // down.
@@ -180,7 +185,7 @@ func (h *Host) Get() State {
 	if from.IsZero() {
 		from = h.started
 	}
-	s := State{Name: h.Name, Up: time.Since(from) < time.Minute, Now: h.last, Docker: h.docker != nil,
+	s := State{Name: h.Name, Optional: h.cfg.Optional, Up: time.Since(from) < time.Minute, Now: h.last, Docker: h.docker != nil,
 		DockerUp: h.docker != nil && time.Since(h.listAt) < 2*time.Minute, Containers: h.list}
 	if h.err != nil {
 		s.Error = h.err.Error()
@@ -229,28 +234,43 @@ func (h *Host) Container(name string) (c Container, found, known bool) {
 // HasDocker says whether containers of this machine are read.
 func (h *Host) HasDocker() bool { return h.docker != nil }
 
+// WantsDisk says whether the config names this disk, and Disks which ones.
+func (h *Host) WantsDisk(mount string) bool { return slices.Contains(h.cfg.Disks, mount) }
+
+// Disks are the mount points the config names.
+func (h *Host) Disks() []string { return h.cfg.Disks }
+
 // TooHot and TooFull tell whether a limit has been exceeded for 5 minutes on
-// end. They are asked regularly and remember since when.
-func (h *Host) TooHot(limit float64) bool {
+// end. They are asked regularly and remember since when. Nothing is known
+// before the first reading, and in the first of those minutes: after a restart
+// an old alarm must not look as if it were over.
+func (h *Host) TooHot(limit float64) (hot, known bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return over(&h.hotSince, h.last != nil && h.last.Temp != nil && *h.last.Temp >= limit)
+	if h.last == nil || h.last.Temp == nil {
+		return false, false
+	}
+	return over(&h.hotSince, *h.last.Temp >= limit)
 }
 
 // TooFull is TooHot for the memory.
-func (h *Host) TooFull(limit float64) bool {
+func (h *Host) TooFull(limit float64) (full, known bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return over(&h.fullSince, h.last != nil && h.last.Mem() >= limit)
+	if h.last == nil {
+		return false, false
+	}
+	return over(&h.fullSince, h.last.Mem() >= limit)
 }
 
-func over(since *time.Time, now bool) bool {
+func over(since *time.Time, now bool) (over, known bool) {
 	if !now {
 		*since = time.Time{}
-		return false
+		return false, true
 	}
 	if since.IsZero() {
 		*since = time.Now()
 	}
-	return time.Since(*since) >= hotFor
+	over = time.Since(*since) >= hotFor
+	return over, over
 }

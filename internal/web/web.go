@@ -52,13 +52,16 @@ func (s *Server) Handler() http.Handler {
 	})
 	in.HandleFunc("GET /assets/{file}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
+		if strings.HasSuffix(r.URL.Path, ".webmanifest") { // not every system knows it
+			w.Header().Set("Content-Type", "application/manifest+json")
+		}
 		http.StripPrefix("/assets", static).ServeHTTP(w, r)
 	})
 	in.HandleFunc("GET /api/state", s.state)
 	in.HandleFunc("GET /api/live", s.live)
 	in.HandleFunc("GET /api/history", s.history)
-	in.HandleFunc("POST /api/check", ours(func(w http.ResponseWriter, _ *http.Request) {
-		s.Checks.Refresh()
+	in.HandleFunc("POST /api/check", ours(func(w http.ResponseWriter, r *http.Request) {
+		s.Checks.Refresh(r.URL.Query()["name"]...) // without a name: all
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	in.HandleFunc("POST /api/speedtest", ours(s.speedtest))
@@ -67,7 +70,7 @@ func (s *Server) Handler() http.Handler {
 	out := http.NewServeMux()
 	out.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	push := func(w http.ResponseWriter, r *http.Request) {
-		if !s.Checks.Push(r.PathValue("token"), r.FormValue("status") != "down") {
+		if !s.Checks.Push(r.PathValue("token"), r.FormValue("status") != "down", r.FormValue("msg")) {
 			http.NotFound(w, r)
 			return
 		}
@@ -145,21 +148,39 @@ type event struct {
 	Start    int64    `json:"start"`
 	End      int64    `json:"end"` // 0: still going on
 	Services []string `json:"services"`
+	// Why names the reason for those that gave one.
+	Why map[string]string `json:"why,omitempty"`
+	// Times has the beginning and the end of each: one may come later and be
+	// back sooner than the rest. No end: it is still down.
+	Times map[string][2]int64 `json:"times"`
 }
 
 func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	hosts := []collect.State{}
 	for _, h := range s.Hosts {
-		hosts = append(hosts, h.Get())
+		if x := h.Get(); !x.Off() { // one that is off is among the checks
+			hosts = append(hosts, x)
+		}
 	}
 	events := []event{}
 	for _, e := range s.Alerts.Events() {
-		x := event{Start: e.Start.UnixMilli(), Services: []string{}}
+		x := event{Start: e.Start.UnixMilli(), Services: []string{}, Times: map[string][2]int64{}}
 		if !e.LastUp.IsZero() {
 			x.End = e.LastUp.UnixMilli()
 		}
 		for _, h := range e.Sorted() {
 			x.Services = append(x.Services, h.Name)
+			t := [2]int64{h.Down.UnixMilli()}
+			if !h.Up.IsZero() {
+				t[1] = h.Up.UnixMilli()
+			}
+			x.Times[h.Name] = t
+			if h.Why != "" {
+				if x.Why == nil {
+					x.Why = map[string]string{}
+				}
+				x.Why[h.Name] = h.Why
+			}
 		}
 		events = append(events, x)
 	}
@@ -347,6 +368,8 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 		up := 0
 		if m.Up {
 			up = 1
+		} else if m.Off() {
+			up = 3 // Uptime Kuma's number for maintenance: not up, and nobody has to do anything
 		}
 		fmt.Fprintf(&b, "monitor_status{%s} %d\n", l, up)
 		if m.Up && m.Ms > 0 {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/mail"
 	"net/url"
 	"os"
 	"regexp"
@@ -31,6 +32,7 @@ type Config struct {
 	Checks   []Check  `yaml:"checks"`
 	Actions  Actions  `yaml:"actions"`
 	Telegram Telegram `yaml:"telegram"`
+	Email    Email    `yaml:"email"`
 	// Speedtest measures the internet connection; nil: never.
 	Speedtest *Speedtest `yaml:"speedtest"`
 	Webhook   string     `yaml:"webhook"`
@@ -42,10 +44,11 @@ type Config struct {
 // Host is one machine.
 type Host struct {
 	Name         string   `yaml:"name"`
-	NodeExporter string   `yaml:"node_exporter"` // empty: this machine, from /proc
+	NodeExporter string   `yaml:"node_exporter"` // or windows_exporter; empty: this machine, from /proc
 	Network      string   `yaml:"network"`       // interface; empty: the busiest one
 	Disks        []string `yaml:"disks"`         // mount points; empty: all real ones
 	Docker       string   `yaml:"docker"`        // unix:///var/run/docker.sock or http://proxy:2375
+	Optional     bool     `yaml:"optional"`      // it may be off: a laptop, a desktop
 }
 
 // Limit is where a graph turns yellow and red.
@@ -83,13 +86,14 @@ type Speedtest struct {
 // SpeedCheck is the name of the check that alerts.speed makes.
 const SpeedCheck = "Internet speed"
 
-// Check is one thing that has to answer. Exactly one of HTTP, TCP, DNS,
-// Container and Push says how.
+// Check is one thing that has to answer. Exactly one of HTTP, TCP, Ping,
+// DNS, Container and Push says how.
 type Check struct {
 	Name      string   `yaml:"name"`
 	Group     string   `yaml:"group"`
 	HTTP      string   `yaml:"http"`
 	TCP       string   `yaml:"tcp"`
+	Ping      string   `yaml:"ping"`   // name or address of a device without an open port
 	DNS       string   `yaml:"dns"`    // name to look up
 	Server    string   `yaml:"server"` // DNS server; empty: the system's
 	Container string   `yaml:"container"`
@@ -101,6 +105,7 @@ type Check struct {
 	Contains  string   `yaml:"contains"` // text the answer must have
 	Insecure  bool     `yaml:"insecure"` // accept any certificate
 	Follow    *bool    `yaml:"follow"`   // redirects; default yes
+	Optional  bool     `yaml:"optional"` // it may be off: no message, no outage
 	Action    string   `yaml:"action"`   // offered in Telegram while it is down
 }
 
@@ -120,6 +125,15 @@ type Action struct {
 type Telegram struct {
 	Token string `yaml:"token"`
 	Chat  string `yaml:"chat"`
+}
+
+// Email is a mail server to send through and who gets the letters.
+type Email struct {
+	Server   string `yaml:"server"` // host:port; 465 is encrypted at once, any other port asks for STARTTLS
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
+	From     string `yaml:"from"` // default: user
+	To       string `yaml:"to"`   // one address or several with commas
 }
 
 // Duration reads "30s", "5m", "1h".
@@ -271,6 +285,9 @@ func (c *Config) defaults() {
 		}
 		if k.Retries == nil {
 			v := 1
+			if k.Push != "" {
+				v = 0 // a job that runs once a day must not need two days
+			}
 			k.Retries = &v
 		}
 		if k.Status == "" {
@@ -294,7 +311,7 @@ func (c *Config) defaults() {
 
 // Kind says how the check asks.
 func (k Check) Kind() string {
-	for _, x := range [][2]string{{"http", k.HTTP}, {"tcp", k.TCP}, {"dns", k.DNS}, {"container", k.Container}, {"push", k.Push}} {
+	for _, x := range [][2]string{{"http", k.HTTP}, {"tcp", k.TCP}, {"ping", k.Ping}, {"dns", k.DNS}, {"container", k.Container}, {"push", k.Push}} {
 		if x[1] != "" {
 			return x[0]
 		}
@@ -363,13 +380,13 @@ func (c *Config) validate() error {
 		}
 		names[k.Name] = true
 		n := 0
-		for _, v := range []string{k.HTTP, k.TCP, k.DNS, k.Container, k.Push} {
+		for _, v := range []string{k.HTTP, k.TCP, k.Ping, k.DNS, k.Container, k.Push} {
 			if v != "" {
 				n++
 			}
 		}
 		if n != 1 {
-			bad("check %s: needs exactly one of http, tcp, dns, container, push", k.Name)
+			bad("check %s: needs exactly one of http, tcp, ping, dns, container, push", k.Name)
 		}
 		if k.HTTP != "" && !isURL(k.HTTP) {
 			bad("check %s: http must be a full address", k.Name)
@@ -453,6 +470,23 @@ func (c *Config) validate() error {
 	if c.Telegram.Chat != "" {
 		if _, err := strconv.ParseInt(c.Telegram.Chat, 10, 64); err != nil {
 			bad("telegram: chat must be a number")
+		}
+	}
+	if m := &c.Email; *m != (Email{}) {
+		if m.From == "" {
+			m.From = m.User
+		}
+		if h, p, err := net.SplitHostPort(m.Server); err != nil || h == "" || p == "" {
+			bad("email: server must be host:port, such as smtp.example.com:587")
+		}
+		if (m.User == "") != (m.Password == "") {
+			bad("email: needs both user and password, or none of them")
+		}
+		if _, err := mail.ParseAddress(m.From); err != nil {
+			bad("email: from must be an address")
+		}
+		if _, err := mail.ParseAddressList(m.To); err != nil {
+			bad("email: to must be an address, or several with commas")
 		}
 	}
 	for n, v := range map[string]string{"webhook": c.Webhook, "heartbeat": c.Heartbeat, "url": c.URL} {

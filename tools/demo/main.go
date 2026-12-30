@@ -148,7 +148,22 @@ func main() {
 		must(err)
 		must(os.WriteFile(filepath.Join(dir, name), b, 0o600))
 	}
-	write("speed.json", m{"phase": 17 * time.Minute, "tried": time.UnixMilli(last["at"].(int64)), "last": last})
+	tests := []m{}
+	for i := range 6 {
+		t := m{}
+		for k, v := range last {
+			t[k] = v
+		}
+		t["at"] = last["at"].(int64) - int64(5-i)*3600_000
+		if i == 2 {
+			t = m{"at": t["at"], "error": "download: no answer in time"}
+		} else {
+			t["down"] = last["down"].(float64) - float64(i*7%5)*9e6
+		}
+		tests = append(tests, t)
+	}
+	write("speed.json", m{"phase": 17 * time.Minute, "tried": time.UnixMilli(last["at"].(int64)), "last": last, "tests": tests})
+	checks["Laptop"] = m{"known": true, "up": false, "since": now.Add(-5 * time.Hour)}
 	write("checks.json", checks)
 	write("events.json", m{"log": []m{event(16*day, 47*time.Minute, sites[:6]...), event(9*day, 4*time.Minute, "Documents"), event(31*time.Hour, 11*time.Minute, "Photos", "Media")}})
 
@@ -222,7 +237,7 @@ func main() {
 
 	var c strings.Builder
 	fmt.Fprintf(&c, "speedtest: {download: 'http://127.0.0.1:8098/down', upload: 'http://127.0.0.1:8098/up'}\n")
-	fmt.Fprintf(&c, "data_dir: %s\nhosts: [{name: Server, node_exporter: 'http://127.0.0.1:8098', docker: 'http://127.0.0.1:8098'}]\nchecks:\n", dir)
+	fmt.Fprintf(&c, "data_dir: %s\nhosts: [{name: Server, node_exporter: 'http://127.0.0.1:8098', docker: 'http://127.0.0.1:8098'}, {name: Laptop, node_exporter: 'http://127.0.0.1:1', optional: true}]\nchecks:\n", dir)
 	for i, s := range sites {
 		g := "Apps"
 		if i > 5 {
@@ -230,6 +245,7 @@ func main() {
 		}
 		fmt.Fprintf(&c, "- {name: %s, group: %s, http: 'http://127.0.0.1:8098/ok/%d'}\n", s, g, 8+i*9)
 	}
+	fmt.Fprintf(&c, "- {name: Speaker, group: Network, ping: 127.0.0.1}\n")
 	must(os.WriteFile(filepath.Join(dir, "steady.yml"), []byte(c.String()), 0o600))
 	cmd := exec.Command("go", "run", ".", "-config", filepath.Join(dir, "steady.yml"))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

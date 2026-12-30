@@ -6,23 +6,27 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Steady">
 <title>Steady</title>
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/icon-180.png">
+<link rel="manifest" href="assets/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="stylesheet" href="assets/app.css">
 </head>
 <body>
 <header>
   <div class="bar">
-    <h1><span id="dot" class="dot"></span><span id="title">Steady</span></h1>
+    <a class="brand" href="#overview"><img src="assets/icon.svg" alt="" width="26" height="26">Steady</a>
     <nav aria-label="Sections">
-      <a href="#overview">Overview</a>
-      <a href="#containers">Containers</a>
-      <a href="#events">Events</a>
+      <a href="#overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h4l2.5-7 4 13 2.5-6h3"/></svg>Overview</a>
+      <a href="#containers"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Containers</a>
+      <a href="#history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3.5 2M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17z"/></svg>History</a>
     </nav>
   </div>
 </header>
 <main id="main"><noscript>This page needs JavaScript.</noscript></main>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<div class="tip num" id="tip" aria-hidden="true" hidden></div>
 <script src="assets/app.js"></script>
 </body>
 </html>

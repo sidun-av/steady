@@ -32,6 +32,8 @@ type words struct {
 	stale, retry, working   string
 	soon, still, someUp     string
 	sent, refused           string
+	test, testSub           string
+	date                    string // how a letter writes a moment: it may be read days later
 }
 
 func plural(n int, one, few, many string) string {
@@ -61,8 +63,8 @@ var languages = map[string]words{
 			}
 			return s(n, "service") + " are not responding"
 		},
-		down:  map[string]string{"": "%s is not responding", "disk": "%s is almost full", "temperature": "%s is too high", "memory": "%s is almost used up", "push": "%s: no report", "container": "%s is not running", "speed": "%s is low"},
-		up:    map[string]string{"": "%s works again", "disk": "%s has room again", "temperature": "%s is normal again", "memory": "%s is normal again", "push": "%s reported again", "container": "%s is running again", "speed": "%s is normal again"},
+		down:  map[string]string{"": "%s is not responding", "disk": "%s is almost full", "temperature": "%s is too high", "memory": "%s is almost used up", "push": "%s: no report", "report": "%s reports a failure", "missing": "%s is gone", "locked": "%s can only be read", "untested": "%s cannot be measured", "container": "%s is not running", "speed": "%s is low"},
+		up:    map[string]string{"": "%s works again", "disk": "%s has room again", "temperature": "%s is normal again", "memory": "%s is normal again", "push": "%s reported again", "report": "%s is fine again", "missing": "%s is back", "locked": "%s can be written again", "untested": "%s is measured again", "container": "%s is running again", "speed": "%s is normal again"},
 		allUp: "Everything works again", allWork: "Everything works", since: "Since %s", already: "%d back", list: "Full list", other: "Other",
 		recovered: "Everything works again. It took %s.", minute: "less than a minute", min: "%d min", hour: "%d h", day: "%d d",
 		certs: func(d int) string { return "Certificate expires in " + s(d, "day") },
@@ -72,6 +74,7 @@ var languages = map[string]words{
 		stale: "This button is out of date", retry: "That did not work, try again", working: "It works already",
 		soon: "All of them answer again. The message will follow in a moment.", still: "Not answering: %s", someUp: "Back: %d. ",
 		sent: "Sent: %s", refused: "The request was refused: %s",
+		test: "Messages from steady arrive", testSub: "This is a test. Nothing is broken.", date: "2 Jan 15:04",
 	},
 	"ru": {
 		services: func(n int) string {
@@ -83,8 +86,8 @@ var languages = map[string]words{
 		notAnswering: func(n int) string {
 			return "Не " + plural(n, "отвечает", "отвечают", "отвечают") + fmt.Sprintf(" %d %s", n, plural(n, "сервис", "сервиса", "сервисов"))
 		},
-		down:  map[string]string{"": "%s не отвечает", "disk": "%s: диск почти заполнен", "temperature": "%s: слишком высокая", "memory": "%s: почти закончилась", "push": "%s: нет отчёта", "container": "%s не запущен", "speed": "%s: ниже нормы"},
-		up:    map[string]string{"": "%s снова работает", "disk": "%s: место снова есть", "temperature": "%s: снова в норме", "memory": "%s: снова в норме", "push": "%s: отчёт пришёл", "container": "%s снова запущен", "speed": "%s: снова в норме"},
+		down:  map[string]string{"": "%s не отвечает", "disk": "%s: диск почти заполнен", "temperature": "%s: слишком высокая", "memory": "%s: почти закончилась", "push": "%s: нет отчёта", "report": "%s: сообщает о сбое", "missing": "%s: диск пропал", "locked": "%s: диск только для чтения", "untested": "%s: не измеряется", "container": "%s не запущен", "speed": "%s: ниже нормы"},
+		up:    map[string]string{"": "%s снова работает", "disk": "%s: место снова есть", "temperature": "%s: снова в норме", "memory": "%s: снова в норме", "push": "%s: отчёт пришёл", "report": "%s: снова в порядке", "missing": "%s: диск снова на месте", "locked": "%s: на диск снова можно писать", "untested": "%s: снова измеряется", "container": "%s снова запущен", "speed": "%s: снова в норме"},
 		allUp: "Всё снова работает", allWork: "Всё работает", since: "С %s", already: "%d уже в порядке", list: "Полный список", other: "Прочее",
 		recovered: "Всё снова работает. Простой %s.", minute: "меньше минуты", min: "%d мин", hour: "%d ч", day: "%d дн",
 		certs: func(d int) string {
@@ -96,6 +99,7 @@ var languages = map[string]words{
 		stale: "Кнопка устарела", retry: "Не получилось, попробуйте ещё раз", working: "Уже работает",
 		soon: "Уже отвечают все. Сообщение сейчас обновится.", still: "Не отвечают: %s", someUp: "Уже отвечают: %d. ",
 		sent: "Отправлено: %s", refused: "Запрос не принят: %s",
+		test: "Сообщения от steady доходят", testSub: "Это проверка. Ничего не сломалось.", date: "02.01 15:04",
 	},
 }
 
@@ -143,8 +147,23 @@ func phrase(m map[string]string, kind, name string) string {
 	return fmt.Sprintf(f, name)
 }
 
+// kind is the kind of the check, or what exactly happened to it.
+func (h *Hit) kind() string {
+	switch {
+	case h.Kind == "push" && strings.HasPrefix(h.Why, check.Reported):
+		return "report"
+	case h.Kind == "disk" && h.Why == check.ReadOnly:
+		return "locked"
+	case h.Kind == "disk" && h.Why != "" && !strings.HasSuffix(h.Why, check.Full):
+		return "missing"
+	case h.Kind == "speed" && h.Why != "" && !strings.HasSuffix(h.Why, check.Mbit):
+		return "untested"
+	}
+	return h.Kind
+}
+
 func answers(kind string) bool {
-	return kind == "http" || kind == "tcp" || kind == "dns" || kind == "host"
+	return kind == "http" || kind == "tcp" || kind == "dns" || kind == "ping" || kind == "host"
 }
 
 // title says it all in one line.
@@ -152,11 +171,11 @@ func (w words) title(e *Event) string {
 	hits, down := e.Sorted(), e.down()
 	switch {
 	case down == 0 && len(hits) == 1:
-		return phrase(w.up, hits[0].Kind, hits[0].Name)
+		return phrase(w.up, hits[0].kind(), hits[0].Name)
 	case down == 0:
 		return w.allUp
 	case down == 1:
-		return phrase(w.down, hits[0].Kind, hits[0].Name)
+		return phrase(w.down, hits[0].kind(), hits[0].Name)
 	}
 	for _, h := range hits {
 		if h.Up.IsZero() && !answers(h.Kind) {
@@ -183,6 +202,9 @@ func (w words) event(e *Event) (rich, plain string) {
 		sub = fmt.Sprintf(w.since, clock(e.Start))
 		if back := len(hits) - down; back > 0 {
 			sub += " · " + fmt.Sprintf(w.already, back)
+		}
+		if len(hits) == 1 && hits[0].Why != "" {
+			sub += " · " + esc(hits[0].Why)
 		}
 	} else {
 		sub = clock(e.Start) + " – " + clock(e.LastUp) + " · " + w.span(e.LastUp.Sub(e.Start))
@@ -274,4 +296,60 @@ func (w words) status(all []check.Status, muted, now time.Time) (rich, plain str
 		plain += fmt.Sprintf("\n\n%s · %d/%d\n<blockquote expandable>%s</blockquote>", esc(g), up, len(ms), strings.TrimPrefix(list, "\n"))
 	}
 	return rich, plain
+}
+
+// page is a letter: what, since when, a table and a button. Mail programs know
+// neither style sheets nor variables, and turn plain colours dark by themselves.
+func page(title, colour, sub, table, open, url string) string {
+	s := `<div style="max-width:560px;margin:0 auto;padding:24px 16px;font:16px/1.45 -apple-system,'Segoe UI',Roboto,sans-serif">`
+	if colour != "" {
+		s += `<div style="width:12px;height:12px;border-radius:6px;background:` + colour + `;margin-bottom:12px"></div>`
+	}
+	s += `<h1 style="font-size:22px;line-height:1.25;margin:0 0 4px">` + esc(title) + `</h1><p style="margin:0;opacity:.65">` + esc(sub) + `</p>`
+	if table != "" {
+		s += `<table style="width:100%;border-collapse:collapse;margin-top:20px;font-size:15px">` + table + `</table>`
+	}
+	if url != "" {
+		s += `<p style="margin:24px 0 0"><a href="` + esc(url) + `" style="display:inline-block;padding:9px 18px;border-radius:18px;background:#007aff;color:#fff;text-decoration:none">` + esc(open) + `</a></p>`
+	}
+	return s + `</div>`
+}
+
+const red, green, orange = "#ff3b30", "#34c759", "#ff9500"
+
+// letter is an outage as an e-mail: the state at the moment it is written.
+func (w words) letter(e *Event, url string) (subject, html, text string) {
+	hits, down := e.Sorted(), e.down()
+	title, colour := w.title(e), red
+	day := func(t time.Time) string { return t.Format(w.date) }
+	sub := fmt.Sprintf(w.since, day(e.Start))
+	if down == 0 {
+		colour, sub = green, day(e.Start)+" – "+day(e.LastUp)+" · "+w.span(e.LastUp.Sub(e.Start))
+	}
+	var rows, lines strings.Builder
+	for _, h := range hits {
+		m, c, when := "🔴", red, day(h.Down)
+		if !h.Up.IsZero() {
+			m, c, when = "🟢", green, day(h.Down)+" – "+day(h.Up)
+		}
+		why := ""
+		if h.Why != "" {
+			why = `<br><span style="font-size:13px;opacity:.65">` + esc(h.Why) + `</span>`
+		}
+		fmt.Fprintf(&rows, `<tr><td style="padding:9px 0;border-top:1px solid rgba(128,128,128,.25)"><span style="color:%s">●</span> %s%s</td><td style="padding:9px 0;border-top:1px solid rgba(128,128,128,.25);text-align:right;white-space:nowrap;opacity:.65">%s</td></tr>`, c, esc(h.Name), why, when)
+		fmt.Fprintf(&lines, "\n%s %s · %s", m, h.Name, when)
+		if h.Why != "" {
+			lines.WriteString(" · " + h.Why)
+		}
+	}
+	text = title + "\n" + sub + "\n" + lines.String() + "\n"
+	if url != "" {
+		text += "\n" + url + "\n"
+	}
+	return mark(down) + title, page(title, colour, sub, rows.String(), w.panel, url), text
+}
+
+func (w words) certLetter(days int, hosts []string, url string) (subject, html, text string) {
+	t, n := w.certs(days), strings.Join(hosts, ", ")
+	return "🟠 " + t, page(t, orange, n, "", w.panel, url), t + "\n" + n + "\n"
 }

@@ -41,13 +41,13 @@ func main() {
 		fmt.Println(version)
 		return
 	case "":
-	case "check-config", "healthcheck":
+	case "check-config", "healthcheck", "test-messages":
 	case "import-speedtest":
 		if flag.NArg() != 2 {
 			log.Fatal("usage: steady import-speedtest FILE.csv (stop steady first)")
 		}
 	default:
-		log.Fatalf("unknown command %q: check-config, healthcheck, import-speedtest, version or nothing", flag.Arg(0))
+		log.Fatalf("unknown command %q: check-config, healthcheck, test-messages, import-speedtest, version or nothing", flag.Arg(0))
 	}
 	c, err := config.Load(*path)
 	if os.IsNotExist(err) && flag.Arg(0) != "check-config" {
@@ -63,6 +63,10 @@ func main() {
 	case "healthcheck":
 		if !healthy(c.Listen) {
 			os.Exit(1)
+		}
+	case "test-messages":
+		if err := alert.New(c, nil).Test(context.Background()); err != nil {
+			log.Fatal(err)
 		}
 	case "import-speedtest":
 		if err := importSpeed(c, flag.Arg(1)); err != nil {
@@ -104,7 +108,7 @@ func run(c *config.Config) error {
 	go func() { checks.Run(ctx, hosts, *c.Alerts.Disk); close(done) }()
 	go alerts.Run(ctx)
 	if c.Heartbeat != "" {
-		go heartbeat(ctx, c.Heartbeat)
+		go heartbeat(ctx, c.Heartbeat, alerts.Alive)
 	}
 	log.Printf("steady %s: %d machines, %d checks, listening on %s", version, len(hosts), len(c.Checks), c.Listen)
 	err = (&web.Server{Config: c, Hosts: hosts, Checks: checks, Alerts: alerts, Speed: tests, Store: st, Version: version}).Serve(ctx)
@@ -159,11 +163,27 @@ func importSpeed(c *config.Config, path string) error {
 	return nil
 }
 
-// heartbeat tells somebody outside every minute that this machine lives.
-func heartbeat(ctx context.Context, url string) {
+// heartbeat tells somebody outside every minute that this machine lives and
+// that steady still looks after it.
+func heartbeat(ctx context.Context, url string, alive func() bool) {
 	client := &http.Client{Timeout: 20 * time.Second}
 	ok := true
-	for ctx.Err() == nil {
+	wait := func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Minute):
+		}
+	}
+	hangs := false
+	time.Sleep(5 * time.Second) // the first look
+	for ; ctx.Err() == nil; wait() {
+		if now := !alive(); now != hangs {
+			hangs = now
+			log.Printf("heartbeat: %v", map[bool]string{true: "stopped, the checks hang", false: "goes on"}[hangs])
+		}
+		if hangs {
+			continue // the silence is the message
+		}
 		res, err := client.Get(url)
 		if err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
@@ -172,10 +192,6 @@ func heartbeat(ctx context.Context, url string) {
 		if good := err == nil && res.StatusCode < 300; good != ok {
 			ok = good
 			log.Printf("heartbeat: %v", map[bool]string{true: "answers again", false: "no answer"}[ok])
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(time.Minute):
 		}
 	}
 }

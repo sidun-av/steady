@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -26,7 +27,9 @@ const (
 	upload   = 25_000_000 // bytes in one upload request
 	least    = 100_000    // an answer smaller than this is not a test file
 	pings    = 10
-	rampPart = 0.3 // of the time: TCP is still finding its speed, not counted
+	rampPart = 0.3         // of the time: TCP is still finding its speed, not counted
+	enough   = 600_000_000 // bytes of one direction: a fast line is known by then, and Cloudflare refuses soon after
+	shortest = time.Second // that is counted, however fast the line is
 )
 
 // noise is what is uploaded, over and over: random, so that nothing on the way
@@ -97,7 +100,13 @@ func measure(ctx context.Context, c config.Speedtest) (Result, time.Time, error)
 
 	run := func(what string, one func(context.Context, *atomic.Int64) error) *float64 {
 		v, err := flood(ctx, c.Connections, time.Duration(c.Duration), one)
-		if err != nil {
+		if err != nil && v > 0 { // refused, but only after enough was measured
+			var no refusal
+			if errors.As(err, &no) && no.until.After(until) {
+				until = no.until
+			}
+			log.Printf("speed test: %s: %v", what, err)
+		} else if err != nil {
 			fail(what, err)
 		}
 		if v == 0 {
@@ -271,10 +280,10 @@ func flood(parent context.Context, conns int, d time.Duration, one func(context.
 		switch {
 		case begun.IsZero():
 		case fromAt.IsZero():
-			if now.Sub(begun) >= ramp {
+			if b := now.Sub(begun); b >= ramp || n >= enough/3 && b >= min(ramp, shortest) {
 				from, fromAt = n, now
 			}
-		case now.Sub(begun) >= d:
+		case now.Sub(begun) >= d, n >= enough && now.Sub(fromAt) >= shortest:
 			if n == from {
 				return 0, errors.New("the transfer stalled")
 			}
