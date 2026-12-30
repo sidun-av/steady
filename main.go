@@ -22,6 +22,7 @@ import (
 	"github.com/sidun-av/steady/internal/check"
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/proxmox"
 	"github.com/sidun-av/steady/internal/speed"
 	"github.com/sidun-av/steady/internal/store"
 	"github.com/sidun-av/steady/internal/web"
@@ -97,7 +98,15 @@ func run(c *config.Config) error {
 	if tests != nil && c.Alerts.Speed > 0 {
 		own = append(own, check.Own{Name: config.SpeedCheck, Kind: "speed", Ask: tests.Check})
 	}
+	var pve []*proxmox.Server
+	for _, p := range c.Proxmox {
+		x := proxmox.New(p, st)
+		pve = append(pve, x)
+		go x.Run(ctx)
+		own = append(own, check.Own{Name: x.Name, Kind: "proxmox", Ask: x.Check}, check.Own{Name: p.Backup(), Kind: "backup", Ask: x.Backups})
+	}
 	checks := check.New(c, hosts, st, own...)
+	checks.Guests(pve)
 	alerts := alert.New(c, checks)
 	var tested sync.WaitGroup
 	if tests != nil {
@@ -111,7 +120,7 @@ func run(c *config.Config) error {
 		go heartbeat(ctx, c.Heartbeat, alerts.Alive)
 	}
 	log.Printf("steady %s: %d machines, %d checks, listening on %s", version, len(hosts), len(c.Checks), c.Listen)
-	err = (&web.Server{Config: c, Hosts: hosts, Checks: checks, Alerts: alerts, Speed: tests, Store: st, Version: version}).Serve(ctx)
+	err = (&web.Server{Config: c, Hosts: hosts, Proxmox: pve, Checks: checks, Alerts: alerts, Speed: tests, Store: st, Version: version}).Serve(ctx)
 	stop()
 	<-done
 	tested.Wait()

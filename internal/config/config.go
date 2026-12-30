@@ -21,18 +21,19 @@ import (
 // Config is the whole file. ${NAME} in any value is taken from the
 // environment.
 type Config struct {
-	Listen   string   `yaml:"listen"`
-	URL      string   `yaml:"url"`      // public address of the page, for links in messages
-	Password string   `yaml:"password"` // empty: no sign-in (put a proxy in front)
-	Language string   `yaml:"language"` // of messages: en, ru
-	DataDir  string   `yaml:"data_dir"`
-	Hosts    []Host   `yaml:"hosts"`
-	Limits   Limits   `yaml:"limits"`
-	Alerts   Alerts   `yaml:"alerts"`
-	Checks   []Check  `yaml:"checks"`
-	Actions  Actions  `yaml:"actions"`
-	Telegram Telegram `yaml:"telegram"`
-	Email    Email    `yaml:"email"`
+	Listen   string    `yaml:"listen"`
+	URL      string    `yaml:"url"`      // public address of the page, for links in messages
+	Password string    `yaml:"password"` // empty: no sign-in (put a proxy in front)
+	Language string    `yaml:"language"` // of messages: en, ru
+	DataDir  string    `yaml:"data_dir"`
+	Hosts    []Host    `yaml:"hosts"`
+	Proxmox  []Proxmox `yaml:"proxmox"`
+	Limits   Limits    `yaml:"limits"`
+	Alerts   Alerts    `yaml:"alerts"`
+	Checks   []Check   `yaml:"checks"`
+	Actions  Actions   `yaml:"actions"`
+	Telegram Telegram  `yaml:"telegram"`
+	Email    Email     `yaml:"email"`
 	// Speedtest measures the internet connection; nil: never.
 	Speedtest *Speedtest `yaml:"speedtest"`
 	Webhook   string     `yaml:"webhook"`
@@ -50,6 +51,18 @@ type Host struct {
 	Docker       string   `yaml:"docker"`        // unix:///var/run/docker.sock or http://proxy:2375
 	Optional     bool     `yaml:"optional"`      // it may be off: a laptop, a desktop
 }
+
+// Proxmox is one Proxmox VE server, or any one of a cluster.
+type Proxmox struct {
+	Name     string   `yaml:"name"`
+	URL      string   `yaml:"url"`      // https://pve:8006
+	Token    string   `yaml:"token"`    // user@realm!name=secret, with the role PVEAuditor
+	Insecure bool     `yaml:"insecure"` // accept any certificate: Proxmox makes its own
+	Optional []string `yaml:"optional"` // names or numbers of guests that may be off although they start with the machine
+}
+
+// Backup is the name of the check of the backups.
+func (p Proxmox) Backup() string { return p.Name + " backup" }
 
 // Limit is where a graph turns yellow and red.
 type Limit struct {
@@ -254,7 +267,7 @@ func (c *Config) defaults() {
 	}
 	if s := c.Speedtest; s != nil {
 		if s.Every == 0 {
-			s.Every = Duration(time.Hour)
+			s.Every = Duration(6 * time.Hour)
 		}
 		if s.Duration == 0 {
 			s.Duration = Duration(8 * time.Second)
@@ -273,6 +286,11 @@ func (c *Config) defaults() {
 	for i := range c.Hosts {
 		if c.Hosts[i].Name == "" {
 			c.Hosts[i].Name = "Server"
+		}
+	}
+	for i := range c.Proxmox {
+		if c.Proxmox[i].Name == "" {
+			c.Proxmox[i].Name = "Proxmox"
 		}
 	}
 	for i := range c.Checks {
@@ -340,6 +358,7 @@ func (k Check) Accepts(code int) bool {
 
 var (
 	token   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,}$`)
+	pveKey  = regexp.MustCompile(`^[^\s:/]+@[^@!=\s]+![^@!=\s]+=\S+$`)
 	statusR = regexp.MustCompile(`^\s*\d{3}(-\d{3})?(\s*,\s*\d{3}(-\d{3})?)*\s*$`)
 )
 
@@ -421,6 +440,20 @@ func (c *Config) validate() error {
 			if _, ok := c.Actions[k.Action]; !ok {
 				bad("check %s: there is no action %q", k.Name, k.Action)
 			}
+		}
+	}
+	for _, p := range c.Proxmox {
+		for _, n := range []string{p.Name, p.Backup()} {
+			if names[n] || hosts[n] {
+				bad("proxmox %s: the name %q is used twice", p.Name, n)
+			}
+			names[n] = true
+		}
+		if !isURL(p.URL) {
+			bad("proxmox %s: url must be a full address, such as https://pve:8006", p.Name)
+		}
+		if !pveKey.MatchString(p.Token) {
+			bad("proxmox %s: token must look like user@realm!name=secret", p.Name)
 		}
 	}
 	for n, a := range c.Actions {

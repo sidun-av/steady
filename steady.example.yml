@@ -14,6 +14,13 @@ hosts:
     node_exporter: http://laptop.internal:9182   # windows_exporter
     optional: true              # it may be off
 
+# The virtual machines and containers of Proxmox. The token may only read: see README.
+# proxmox:
+#   - url: https://pve.internal:8006
+#     token: ${PROXMOX_TOKEN}     # steady@pve!steady=…
+#     insecure: true              # Proxmox makes its own certificate
+#     optional: [windows]         # may be off although it starts with the machine
+
 # Where the graphs turn yellow and red.
 limits:
   cpu: {high: 60, crit: 90}
@@ -32,7 +39,7 @@ alerts:
 # How fast the internet connection is. Off unless the block is there. Each test
 # moves about your speed × duration of data each way: see README.
 # speedtest:
-#   every: 1h
+#   every: 6h
 #   duration: 8s                  # of each direction
 #   connections: 6
 #   download: https://speed.cloudflare.com/__down?bytes=25000000

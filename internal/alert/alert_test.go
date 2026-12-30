@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -463,5 +464,20 @@ func TestARestartKeepsTheReason(t *testing.T) {
 	}
 	if h := r.st.Event.Hits["a"]; h.Why != "status 502" {
 		t.Errorf("%+v", h)
+	}
+}
+
+func TestWhatIsNoLongerWatchedDidNotComeBack(t *testing.T) {
+	r := setup(t, "en")
+	r.run(7*time.Minute, "a")
+	r.w.down("")
+	r.w.list = slices.DeleteFunc(r.w.list, func(s check.Status) bool { return s.Name == "a" })
+	for range 60 {
+		r.clock = r.clock.Add(lookEvery)
+		r.look(context.Background())
+	}
+	n := len(r.f.calls)
+	if r.f.calls[n-1] != "editMessageText" || !strings.Contains(r.f.html(n-1), "a is no longer watched") {
+		t.Errorf("%v %v", r.f.calls, r.f.bodies[n-1])
 	}
 }

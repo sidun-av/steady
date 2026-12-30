@@ -63,8 +63,8 @@ var languages = map[string]words{
 			}
 			return s(n, "service") + " are not responding"
 		},
-		down:  map[string]string{"": "%s is not responding", "disk": "%s is almost full", "temperature": "%s is too high", "memory": "%s is almost used up", "push": "%s: no report", "report": "%s reports a failure", "missing": "%s is gone", "locked": "%s can only be read", "untested": "%s cannot be measured", "container": "%s is not running", "speed": "%s is low"},
-		up:    map[string]string{"": "%s works again", "disk": "%s has room again", "temperature": "%s is normal again", "memory": "%s is normal again", "push": "%s reported again", "report": "%s is fine again", "missing": "%s is back", "locked": "%s can be written again", "untested": "%s is measured again", "container": "%s is running again", "speed": "%s is normal again"},
+		down:  map[string]string{"": "%s is not responding", "disk": "%s is almost full", "temperature": "%s is too high", "memory": "%s is almost used up", "push": "%s: no report", "report": "%s reports a failure", "missing": "%s is gone", "locked": "%s can only be read", "untested": "%s cannot be measured", "container": "%s is not running", "guest": "%s is not running", "backup": "%s failed", "speed": "%s is low"},
+		up:    map[string]string{"": "%s works again", "disk": "%s has room again", "temperature": "%s is normal again", "memory": "%s is normal again", "push": "%s reported again", "report": "%s is fine again", "missing": "%s is back", "locked": "%s can be written again", "untested": "%s is measured again", "container": "%s is running again", "guest": "%s is running again", "backup": "%s is fine again", "gone": "%s is no longer watched", "speed": "%s is normal again"},
 		allUp: "Everything works again", allWork: "Everything works", since: "Since %s", already: "%d back", list: "Full list", other: "Other",
 		recovered: "Everything works again. It took %s.", minute: "less than a minute", min: "%d min", hour: "%d h", day: "%d d",
 		certs: func(d int) string { return "Certificate expires in " + s(d, "day") },
@@ -86,8 +86,8 @@ var languages = map[string]words{
 		notAnswering: func(n int) string {
 			return "Не " + plural(n, "отвечает", "отвечают", "отвечают") + fmt.Sprintf(" %d %s", n, plural(n, "сервис", "сервиса", "сервисов"))
 		},
-		down:  map[string]string{"": "%s не отвечает", "disk": "%s: диск почти заполнен", "temperature": "%s: слишком высокая", "memory": "%s: почти закончилась", "push": "%s: нет отчёта", "report": "%s: сообщает о сбое", "missing": "%s: диск пропал", "locked": "%s: диск только для чтения", "untested": "%s: не измеряется", "container": "%s не запущен", "speed": "%s: ниже нормы"},
-		up:    map[string]string{"": "%s снова работает", "disk": "%s: место снова есть", "temperature": "%s: снова в норме", "memory": "%s: снова в норме", "push": "%s: отчёт пришёл", "report": "%s: снова в порядке", "missing": "%s: диск снова на месте", "locked": "%s: на диск снова можно писать", "untested": "%s: снова измеряется", "container": "%s снова запущен", "speed": "%s: снова в норме"},
+		down:  map[string]string{"": "%s не отвечает", "disk": "%s: диск почти заполнен", "temperature": "%s: слишком высокая", "memory": "%s: почти закончилась", "push": "%s: нет отчёта", "report": "%s: сообщает о сбое", "missing": "%s: диск пропал", "locked": "%s: диск только для чтения", "untested": "%s: не измеряется", "container": "%s не запущен", "guest": "%s: машина не запущена", "backup": "%s: копия не удалась", "speed": "%s: ниже нормы"},
+		up:    map[string]string{"": "%s снова работает", "disk": "%s: место снова есть", "temperature": "%s: снова в норме", "memory": "%s: снова в норме", "push": "%s: отчёт пришёл", "report": "%s: снова в порядке", "missing": "%s: диск снова на месте", "locked": "%s: на диск снова можно писать", "untested": "%s: снова измеряется", "container": "%s снова запущен", "guest": "%s: машина снова запущена", "backup": "%s: снова в порядке", "gone": "%s: больше не отслеживается", "speed": "%s: снова в норме"},
 		allUp: "Всё снова работает", allWork: "Всё работает", since: "С %s", already: "%d уже в порядке", list: "Полный список", other: "Прочее",
 		recovered: "Всё снова работает. Простой %s.", minute: "меньше минуты", min: "%d мин", hour: "%d ч", day: "%d дн",
 		certs: func(d int) string {
@@ -150,6 +150,8 @@ func phrase(m map[string]string, kind, name string) string {
 // kind is the kind of the check, or what exactly happened to it.
 func (h *Hit) kind() string {
 	switch {
+	case h.Gone && !h.Up.IsZero():
+		return "gone"
 	case h.Kind == "push" && strings.HasPrefix(h.Why, check.Reported):
 		return "report"
 	case h.Kind == "disk" && h.Why == check.ReadOnly:
@@ -163,7 +165,7 @@ func (h *Hit) kind() string {
 }
 
 func answers(kind string) bool {
-	return kind == "http" || kind == "tcp" || kind == "dns" || kind == "ping" || kind == "host"
+	return kind == "http" || kind == "tcp" || kind == "dns" || kind == "ping" || kind == "host" || kind == "proxmox"
 }
 
 // title says it all in one line.

@@ -16,6 +16,7 @@ import (
 
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/proxmox"
 	"github.com/sidun-av/steady/internal/store"
 )
 
@@ -59,6 +60,8 @@ type record struct {
 	Bads  int       `json:"bads"`          // so many reports in a row said "down"
 	Why   string    `json:"why,omitempty"` // what the last of them said
 	Disk  *mount    `json:"disk,omitempty"`
+	Guest *guest    `json:"guest,omitempty"`
+	May   bool      `json:"may,omitempty"` // the guest may be off
 	Hours []Slot    `json:"hours"`
 	Days  []Slot    `json:"days"`
 }
@@ -70,6 +73,12 @@ type mount struct {
 	First    time.Time `json:"first"`
 	Writable bool      `json:"writable"`
 	Forgot   bool      `json:"forgot,omitempty"`
+}
+
+// guest is the machine of a Proxmox server that a check watches.
+type guest struct {
+	Server string `json:"server"`
+	ID     int    `json:"id"`
 }
 
 type item struct {
@@ -125,6 +134,7 @@ type Runner struct {
 	began  time.Time
 	kicked time.Time
 	slots  chan struct{}
+	pve    []*proxmox.Server
 	gone   map[string]record // checks no longer in the config, kept for a while
 }
 
@@ -291,6 +301,94 @@ func (r *Runner) expectDisks(hosts []*collect.Host, limit float64) {
 	}
 }
 
+// Guests adds the checks of Proxmox servers and of the guests seen before. It
+// is called once, before Run.
+func (r *Runner) Guests(servers []*proxmox.Server) {
+	r.pve = servers
+	for _, s := range servers {
+		var ids []int
+		for _, rec := range r.gone {
+			if rec.Guest != nil && rec.Guest.Server == s.Name {
+				ids = append(ids, rec.Guest.ID)
+			}
+		}
+		sort.Ints(ids)
+		for _, id := range ids {
+			r.guest(s, id, "")
+		}
+	}
+}
+
+// guest makes the check of a guest, with what was remembered of it; without a
+// name it keeps the one it had. The lock is held, or nothing runs yet.
+func (r *Runner) guest(s *proxmox.Server, id int, name string) *item {
+	it := &item{kind: "guest", every: selfEvery, retry: 2}
+	for n, rec := range r.gone {
+		if rec.Guest != nil && *rec.Guest == (guest{s.Name, id}) {
+			it.rec = rec
+			delete(r.gone, n)
+			if name == "" {
+				name = n
+			}
+			break
+		}
+	}
+	it.rec.Guest = &guest{s.Name, id}
+	it.cfg = config.Check{Name: r.free(name, s, id), Group: s.Name, Optional: it.rec.May}
+	it.ask = func(context.Context) result {
+		ok, known, gone, why := s.Ask(id)
+		return result{ok: ok, unknown: !known, away: gone, err: why, cert: noCert}
+	}
+	r.add(it)
+	return it
+}
+
+// free makes the name of a guest one that no other check has.
+func (r *Runner) free(name string, s *proxmox.Server, id int) string {
+	for _, x := range r.items {
+		mine := x.rec.Guest != nil && *x.rec.Guest == (guest{s.Name, id})
+		if x.cfg.Name == name && !mine && !x.deleted() {
+			return fmt.Sprintf("%s (%s %d)", name, s.Name, id)
+		}
+	}
+	return name
+}
+
+// deleted says that this was a guest that is there no more.
+func (it *item) deleted() bool { return it.kind == "guest" && it.away }
+
+// syncGuests follows the guests: new ones, new names, and whether they may be off.
+func (r *Runner) syncGuests(ctx context.Context) {
+	for _, s := range r.pve {
+		if !s.Known() {
+			continue
+		}
+		for _, g := range s.Get().Guests {
+			r.mu.Lock()
+			var it *item
+			for _, x := range r.items {
+				if x.rec.Guest != nil && *x.rec.Guest == (guest{s.Name, g.ID}) {
+					it = x
+				}
+			}
+			name := r.free(g.Name, s, g.ID)
+			isNew := it == nil
+			if isNew {
+				it = r.guest(s, g.ID, name)
+			} else if it.cfg.Name != name && !(it.rec.Known && !it.rec.Up) { // an alarm keeps its name
+				it.cfg.Name = name
+			}
+			if may := s.MayBeOff(g); may || g.Boots != nil { // else it is not read yet: what was known holds
+				it.cfg.Optional, it.rec.May = may, may
+			}
+			r.mu.Unlock()
+			if isNew {
+				go r.run(ctx, it, 0)
+			}
+		}
+	}
+}
+
 // Run looks at everything until ctx ends.
 func (r *Runner) Run(ctx context.Context, hosts []*collect.Host, diskLimit float64) {
 	r.mu.Lock()
@@ -302,6 +400,7 @@ func (r *Runner) Run(ctx context.Context, hosts []*collect.Host, diskLimit float
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
 	for {
+		r.syncGuests(ctx)
 		if diskLimit > 0 {
 			for _, h := range hosts {
 				if s := h.Get(); s.Now != nil {
@@ -551,6 +650,9 @@ func (r *Runner) List() []Status {
 	now := r.now()
 	out := make([]Status, 0, len(r.items))
 	for _, it := range r.items {
+		if it.deleted() {
+			continue
+		}
 		k := it.cfg
 		s := Status{Name: k.Name, Group: k.Group, Kind: it.kind, Action: k.Action, Known: it.rec.Known, Up: it.rec.Up, Optional: k.Optional, Away: it.away, Ms: it.ms, Error: it.err,
 			Uptime1: share(it.rec.Hours, now.Unix()/3600-23), Uptime30: share(it.rec.Days, now.Unix()/86400-29),
@@ -583,6 +685,8 @@ func (r *Runner) List() []Status {
 			}
 		case "container":
 			s.Target = k.Container
+		case "guest":
+			s.Target = fmt.Sprintf("%s/%d", it.rec.Guest.Server, it.rec.Guest.ID)
 		}
 		out = append(out, s)
 	}
@@ -610,7 +714,7 @@ func (r *Runner) load() {
 		return
 	}
 	for _, it := range r.items {
-		if rec, ok := m[it.cfg.Name]; ok {
+		if rec, ok := m[it.cfg.Name]; ok && rec.Guest == nil { // a guest may have had this name
 			if rec.Bad && it.cfg.Retries != nil {
 				rec.Bads = *it.cfg.Retries + 1
 			}
@@ -627,7 +731,7 @@ func (r *Runner) load() {
 		if rec.Disk != nil && last.Before(rec.Disk.First) {
 			last = rec.Disk.First
 		}
-		if r.now().Sub(last) < days*24*time.Hour {
+		if rec.Guest != nil || r.now().Sub(last) < days*24*time.Hour {
 			r.gone[n] = rec
 		}
 	}
@@ -641,6 +745,9 @@ func (r *Runner) Save() {
 		m[n] = rec
 	}
 	for _, it := range r.items {
+		if it.deleted() {
+			continue
+		}
 		m[it.cfg.Name] = it.rec
 	}
 	b, err := json.Marshal(m)

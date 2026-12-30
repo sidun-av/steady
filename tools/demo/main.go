@@ -31,6 +31,11 @@ type box struct {
 var boxes = []box{{"jellyfin", 9, 612}, {"immich-server", 3.2, 890}, {"postgres", 1.4, 340}, {"home-assistant", 1.1, 420}, {"nextcloud", 0.8, 510},
 	{"paperless", 0.4, 380}, {"adguard", 0.3, 88}, {"caddy", 0.1, 42}, {"vaultwarden", 0.05, 36}, {"backup", 0, 0}}
 
+var guests = []struct {
+	name, kind   string
+	cpu, mem, of float64 // %, GB, GB
+}{{"home-assistant", "qemu", 6, 3.1, 4}, {"docker", "lxc", 14, 9.4, 16}, {"dns", "lxc", 0.6, 0.2, 0.5}, {"files", "lxc", 1.8, 1.1, 2}, {"windows", "qemu", 0, 0, 0}}
+
 var sites = []string{"Photos", "Media", "Files", "Passwords", "Documents", "Home Assistant", "Router", "DNS"}
 
 const day = 24 * time.Hour
@@ -109,6 +114,10 @@ func main() {
 		for _, b := range boxes[:9] {
 			add("host.Server.ct."+b.name+".cpu", store.Light, t, b.cpu*(0.6+rand.Float64()*0.8))
 			add("host.Server.ct."+b.name+".mem", store.Light, t, b.mem*(0.97+rand.Float64()*0.06)*1024*1024)
+		}
+		for i, g := range guests[:4] {
+			add(fmt.Sprintf("pve.Proxmox.%d.cpu", 100+i), store.Light, t, g.cpu*(0.6+rand.Float64()*0.8))
+			add(fmt.Sprintf("pve.Proxmox.%d.mem", 100+i), store.Light, t, g.mem*(0.97+rand.Float64()*0.06)*1e9)
 		}
 		for i, s := range sites {
 			add("check."+s, store.Light, t, float64(8+i*9)*(0.8+rand.Float64()*0.6))
@@ -209,6 +218,30 @@ func main() {
 			}
 		}
 	})
+	mux.HandleFunc("/api2/json/", func(w http.ResponseWriter, r *http.Request) {
+		var data any = []m{}
+		switch p := strings.TrimPrefix(r.URL.Path, "/api2/json"); {
+		case p == "/cluster/resources":
+			l := []m{{"type": "node", "node": "pve", "status": "online", "uptime": 2e6}}
+			for i, g := range guests {
+				x := m{"type": g.kind, "vmid": 100 + i, "name": g.name, "node": "pve", "status": "running", "cpu": g.cpu / 100 * (0.7 + rand.Float64()*0.6), "mem": g.mem * 1e9, "maxmem": g.of * 1e9, "maxdisk": 3.2e10, "disk": 1.1e10, "uptime": 86400 * (3 + i*4)}
+				if g.of == 0 {
+					x["status"], x["uptime"], x["maxmem"] = "stopped", 0, 4e9
+				}
+				l = append(l, x)
+			}
+			data = l
+		case strings.HasSuffix(p, "/config"):
+			data = m{"onboot": map[bool]int{true: 0, false: 1}[strings.Contains(p, "/104/")]}
+		case strings.HasSuffix(p, "/tasks"):
+			var l []m
+			for i := range guests[:4] {
+				l = append(l, m{"upid": fmt.Sprint(i), "id": fmt.Sprint(100 + i), "endtime": now.Add(-20*time.Hour).Unix() + int64(i)*400, "status": "OK"})
+			}
+			data = l
+		}
+		must(json.NewEncoder(w).Encode(m{"data": data}))
+	})
 	down, up := &pacer{rate: 930e6 / 8}, &pacer{rate: 97e6 / 8}
 	mux.HandleFunc("GET /down", func(w http.ResponseWriter, _ *http.Request) {
 		b := make([]byte, 64<<10)
@@ -237,7 +270,7 @@ func main() {
 
 	var c strings.Builder
 	fmt.Fprintf(&c, "speedtest: {download: 'http://127.0.0.1:8098/down', upload: 'http://127.0.0.1:8098/up'}\n")
-	fmt.Fprintf(&c, "data_dir: %s\nhosts: [{name: Server, node_exporter: 'http://127.0.0.1:8098', docker: 'http://127.0.0.1:8098'}, {name: Laptop, node_exporter: 'http://127.0.0.1:1', optional: true}]\nchecks:\n", dir)
+	fmt.Fprintf(&c, "data_dir: %s\nhosts: [{name: Server, node_exporter: 'http://127.0.0.1:8098', docker: 'http://127.0.0.1:8098'}, {name: Laptop, node_exporter: 'http://127.0.0.1:1', optional: true}]\nproxmox: [{url: 'http://127.0.0.1:8098', token: 'steady@pve!steady=demo'}]\nchecks:\n", dir)
 	for i, s := range sites {
 		g := "Apps"
 		if i > 5 {

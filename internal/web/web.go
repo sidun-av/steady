@@ -23,6 +23,7 @@ import (
 	"github.com/sidun-av/steady/internal/check"
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/proxmox"
 	"github.com/sidun-av/steady/internal/speed"
 	"github.com/sidun-av/steady/internal/store"
 )
@@ -34,6 +35,7 @@ var assets embed.FS
 type Server struct {
 	Config  *config.Config
 	Hosts   []*collect.Host
+	Proxmox []*proxmox.Server
 	Checks  *check.Runner
 	Alerts  *alert.Engine
 	Speed   *speed.Tester // nil: no speed tests
@@ -186,6 +188,13 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	}
 	all := map[string]any{"now": time.Now().UnixMilli(), "version": s.Version, "limits": s.Config.Limits,
 		"hosts": hosts, "checks": s.Checks.List(), "events": events}
+	if len(s.Proxmox) > 0 {
+		l := []proxmox.State{}
+		for _, p := range s.Proxmox {
+			l = append(l, p.Get())
+		}
+		all["proxmox"] = l
+	}
 	if s.Speed != nil {
 		all["speed"] = s.Speed.State()
 	}
@@ -268,6 +277,22 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	if c := r.FormValue("check"); c != "" {
 		ps, err := s.Checks.History(c, from, to, n)
 		add("ms", ps, err)
+		reply(w, out)
+		return
+	}
+	if name := r.FormValue("proxmox"); name != "" {
+		i := slices.IndexFunc(s.Proxmox, func(p *proxmox.Server) bool { return p.Name == name })
+		id, err := strconv.Atoi(r.FormValue("guest"))
+		if i < 0 || err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		for _, k := range strings.Split(r.FormValue("keys"), ",") {
+			if k == "cpu" || k == "mem" {
+				ps, err := s.Proxmox[i].History(id, k, from, to, n)
+				add(k, ps, err)
+			}
+		}
 		reply(w, out)
 		return
 	}
@@ -405,6 +430,18 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 			if c.Known {
 				gauge("container_cpu_percent", `,name="`+escape.Replace(c.Name)+`"`, &c.CPU)
 				gauge("container_memory_bytes", `,name="`+escape.Replace(c.Name)+`"`, &c.Mem)
+			}
+		}
+	}
+	for _, p := range s.Proxmox {
+		st := p.Get()
+		if !st.Up {
+			continue
+		}
+		for _, g := range st.Guests {
+			if g.Up() {
+				l := fmt.Sprintf(`proxmox="%s",id="%d",name="%s"`, escape.Replace(p.Name), g.ID, escape.Replace(g.Name))
+				fmt.Fprintf(&b, "steady_guest_cpu_percent{%s} %g\nsteady_guest_memory_bytes{%s} %g\n", l, g.CPU, l, g.Mem)
 			}
 		}
 	}

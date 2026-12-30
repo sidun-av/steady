@@ -41,6 +41,7 @@ type Hit struct {
 	Down time.Time `json:"down"`
 	Up   time.Time `json:"up"` // zero while it is down
 	Why  string    `json:"why,omitempty"`
+	Gone bool      `json:"gone,omitempty"` // it did not come back: nobody watches it any more
 }
 
 // Event is one outage, from the first failure to the last recovery.
@@ -196,7 +197,7 @@ func (b *Engine) step(list []check.Status) {
 				h = &Hit{Name: m.Name, Kind: m.Kind, Down: now}
 				e.Hits[m.Name] = h
 			}
-			h.Up = time.Time{}
+			h.Up, h.Gone = time.Time{}, false
 			if m.Error != "" { // after a restart it is not known at once
 				h.Why = m.Error
 			}
@@ -211,7 +212,7 @@ func (b *Engine) step(list []check.Status) {
 	}
 	for name, h := range e.Hits {
 		if !seen[name] && h.Up.IsZero() && now.Sub(b.started) >= appear {
-			h.Up = now // taken out of the config: it cannot come back
+			h.Up, h.Gone = now, true // taken out of the config: it cannot come back
 		}
 	}
 	if e.down() > 0 {
@@ -267,7 +268,7 @@ func (b *Engine) sync(ctx context.Context) {
 			left = append(left, e)
 			continue
 		}
-		if d := e.LastUp.Sub(e.Start); b.tg != nil && !e.Late && d >= longEvent {
+		if d := e.LastUp.Sub(e.Start); b.tg != nil && !e.Late && d >= longEvent && slices.ContainsFunc(e.Sorted(), func(h *Hit) bool { return !h.Gone }) {
 			if err := b.tg.reply(ctx, e.MsgID, fmt.Sprintf(b.w.recovered, b.w.span(d)), b.quiet()); err != nil {
 				log.Printf("telegram: %v", err)
 			}

@@ -15,6 +15,7 @@ import (
 	"github.com/sidun-av/steady/internal/check"
 	"github.com/sidun-av/steady/internal/collect"
 	"github.com/sidun-av/steady/internal/config"
+	"github.com/sidun-av/steady/internal/proxmox"
 	"github.com/sidun-av/steady/internal/speed"
 	"github.com/sidun-av/steady/internal/store"
 )
@@ -133,7 +134,7 @@ func TestSpeed(t *testing.T) {
 	if _, err := speed.Import(strings.NewReader(csv), dir, st, now); err != nil {
 		t.Fatal(err)
 	}
-	s := server(t, "data_dir: "+dir+"\nspeedtest:\n")
+	s := server(t, "data_dir: "+dir+"\nspeedtest: {every: 1h}\n")
 
 	var state struct {
 		Speed speed.State `json:"speed"`
@@ -207,5 +208,51 @@ func TestSpeedTestIsRateLimited(t *testing.T) {
 	res.Body.Close()
 	if wait, _ := strconv.Atoi(res.Header.Get("Retry-After")); res.StatusCode != 429 || wait < 60 || wait > 120 {
 		t.Error(res.StatusCode, wait)
+	}
+}
+
+func TestProxmoxGuests(t *testing.T) {
+	pve := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "PVEAPIToken=a@pve!b=hush" {
+			w.WriteHeader(401)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"type":"lxc","vmid":7,"name":"box","node":"n","status":"running","cpu":0.5,"mem":10,"maxmem":20,"uptime":9}]}`))
+	}))
+	defer pve.Close()
+	dir := t.TempDir()
+	c, err := config.Parse([]byte("data_dir: " + dir + "\nproxmox: [{url: \"" + pve.URL + "\", token: \"a@pve!b=hush\"}]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir + "/series")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := proxmox.New(c.Proxmox[0], st)
+	go p.Run(t.Context())
+	for end := time.Now().Add(5 * time.Second); !p.Known() && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	k := check.New(c, nil, st)
+	s := httptest.NewServer((&Server{Config: c, Proxmox: []*proxmox.Server{p}, Checks: k, Alerts: alert.New(c, k), Store: st}).Handler())
+	defer s.Close()
+	for path, want := range map[string]string{
+		"/api/state": `"proxmox":[{"name":"Proxmox","up":true,"guests":[{"id":7,"name":"box","kind":"LXC"`,
+		"/metrics":   `steady_guest_cpu_percent{proxmox="Proxmox",id="7",name="box"} 50`,
+		"/api/history?proxmox=Proxmox&guest=7&keys=cpu,mem,nope&range=1h": `"a":50`,
+	} {
+		code, body := ask(t, "GET", s.URL+path, "")
+		if code != 200 || !strings.Contains(body, want) || strings.Contains(body, "nope") {
+			t.Errorf("%s: %d %.300s", path, code, body)
+		}
+		if strings.Contains(body, "hush") {
+			t.Errorf("%s shows the token", path)
+		}
+	}
+	for _, path := range []string{"/api/history?proxmox=x&guest=7&keys=cpu&range=1h", "/api/history?proxmox=Proxmox&guest=x&keys=cpu&range=1h"} {
+		if code, _ := ask(t, "GET", s.URL+path, ""); code != 404 {
+			t.Error(path, code)
+		}
 	}
 }

@@ -127,7 +127,7 @@ const icon = (name) => el('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }
 // ---------- is everything all right ----------
 // What the machines watch by themselves: shown in their own cards, and among
 // the services only when it is a problem.
-const OWN = ['host', 'disk', 'temperature', 'memory', 'speed'];
+const OWN = ['host', 'disk', 'temperature', 'memory', 'speed', 'proxmox', 'guest', 'backup'];
 const services = () => state.checks.filter((c) => !OWN.includes(c.kind));
 const resting = (c) => c.optional && c.known && !c.up; // off, and that is all right
 const problems = () => state.checks.filter((c) => c.known && !c.up && !c.optional);
@@ -201,7 +201,7 @@ function month() {
 
 function hero() {
   const bad = problems(), lost = failed > 2, last = state.events.find((e) => e.end);
-  const title = lost ? 'Steady does not answer' : !bad.length ? 'Everything works' : bad.length === 1 ? `${bad[0].name} ${OWN.includes(bad[0].kind) && bad[0].kind !== 'host' ? 'needs attention' : 'is down'}` : `${bad.length} problems`;
+  const title = lost ? 'Steady does not answer' : !bad.length ? 'Everything works' : bad.length === 1 ? `${bad[0].name} ${OWN.includes(bad[0].kind) && !['host', 'proxmox', 'guest'].includes(bad[0].kind) ? 'needs attention' : 'is down'}` : `${bad.length} problems`;
   const sub = lost ? `What you see is from ${time(state.now)}` : [some(services().length, 'service'),
     last ? `last outage ${ago(last.start)}: ${names(last.services, 2)}, ${span(last.end - last.start)}` : 'no outages yet'].join(' · ');
   return el('section', { class: 'hero' },
@@ -394,6 +394,57 @@ function containers() {
   return out.length ? out : [el('p', { class: 'empty' }, 'No machine has docker in the config.')];
 }
 
+// ---------- the guests of Proxmox ----------
+const guestCheck = (p, g) => state.checks.find((c) => c.kind === 'guest' && c.target === `${p.name}/${g.id}`);
+const guestLevel = (p, g) => { const c = guestCheck(p, g); return !p.up ? 'off' : g.state === 'running' ? 'ok' : c && c.known && !c.up && !c.optional ? 'crit' : 'off'; };
+const STATES = { running: 'Running', stopped: 'Stopped', unknown: 'Not known' };
+
+// guestsOf: while Proxmox is silent its last numbers are not those of now.
+const guestsOf = (p) => (p.up ? p.guests : p.guests.map((g) => ({ ...g, state: 'unknown', boot: 0 })));
+
+function machines() {
+  return (state.proxmox || []).map((p) => {
+    const guests = guestsOf(p), n = (s) => guests.filter((g) => g.state === s).length;
+    const sum = [`${n('running')} running`, n('stopped') && `${n('stopped')} stopped`, n('unknown') && `${n('unknown')} not known`].filter(Boolean).join(', ');
+    const use = (part, text, title) => el('span', { class: 'use', title }, el('span', { class: 'track' }, el('i', { css: { width: `${Math.min(100, part)}%` } })), el('span', { class: 'right num' }, text));
+    return el('section', {},
+      el('h2', {}, p.name, el('small', { class: `num ${p.up ? '' : 'bad'}` }, p.up ? sum : p.error || 'Does not answer')),
+      guests.length ? el('div', { class: 'card list' },
+        el('div', { class: 'row ct vm head' }, el('span'), el('span', {}, 'Name'), el('span', { class: 'right' }, 'Processor'), el('span', { class: 'right' }, 'Memory'), el('span', { class: 'right backup' }, 'Backup'), el('span', { class: 'right since' }, 'State')),
+        guests.map((g) => {
+          const run = g.state === 'running', l = guestLevel(p, g), b = g.backup;
+          return el('button', { class: 'row ct vm', 'data-key': `guest/${p.name}/${g.id}`, on: { click: () => openGuest(p.name, g.id) } },
+            el('span', { class: `dot ${l}`, role: 'img', 'aria-label': STATES[g.state] || g.state }),
+            el('span', { class: 'name' }, g.name),
+            run ? use(g.cpu, joined(pct(g.cpu))) : el('span'),
+            run ? use(100 * g.mem / g.memTotal, joined(bytes(g.mem)), `of ${joined(bytes(g.memTotal))}`) : el('span'),
+            el('span', { class: `right backup ${b && !b.ok ? 'bad' : 'muted'}` }, !b ? '–' : b.ok ? ago(b.at) : 'Failed'),
+            el('span', { class: `right since ${l === 'crit' ? 'bad' : 'muted'}` }, run && g.boot ? `Up ${span(state.now - g.boot * 1000).replace(/ \d+ (min|h)$/, '')}` : STATES[g.state] || g.state));
+        })) : p.up ? el('p', { class: 'empty' }, 'No machines yet.') : null);
+  });
+}
+
+function openGuest(server, id) {
+  const p = (state.proxmox || []).find((x) => x.name === server), g = p && guestsOf(p).find((x) => x.id === id);
+  if (!g) return false;
+  const c = guestCheck(p, g), b = g.backup, several = new Set(p.guests.map((x) => x.node)).size > 1;
+  let what = 'cpu';
+  const show = () => open({ title: g.name, level: guestLevel(p, g), unit: what === 'cpu' ? pct : bytes, max: what === 'cpu' ? 100 : g.memTotal, main: what === 'cpu' ? 'Processor' : 'Memory', second: 'Peaks', peaks: true,
+    before: el('div', { class: 'segments', role: 'group', 'aria-label': 'Shown' }, [['cpu', 'Processor'], ['mem', 'Memory']].map(([k, n]) =>
+      el('button', { 'aria-pressed': String(k === what), on: { click: () => { what = k; show(); } } }, n))),
+    load: async (r) => { const l = (await get(`api/history?${q({ proxmox: server, guest: id, keys: what, range: r, n: width() })}`))[what]; return [line(l), line(l, 'm')]; },
+    after: c ? el('div', { class: 'card quarter' }, el('div', { class: 'pair muted' }, el('span', {}, 'Uptime'), el('span', {}, '90 days')), dayline(c, 90)) : null,
+    facts: [
+      fact('State', `${STATES[g.state] || g.state}${g.boot ? ` since ${when(g.boot * 1000)}` : c && c.known && !c.up ? ` since ${when(c.since)}` : ''}`),
+      fact(g.kind === 'VM' ? 'Virtual machine' : 'Container', `${id}${several ? ` on ${g.node}` : ''}`),
+      fact('Memory', joined(bytes(g.memTotal))),
+      g.diskTotal ? fact('Disk', g.disk && g.state === 'running' ? `${joined(bytes(g.disk))} of ${joined(bytes(g.diskTotal))}` : joined(bytes(g.diskTotal))) : null,
+      fact('Last backup', !b ? 'None known' : b.ok ? when(b.at) : `Failed ${when(b.at)}${b.error ? ` (${b.error})` : ''}`),
+    ].filter(Boolean) });
+  show();
+  return true;
+}
+
 // ---------- history ----------
 function historyPage() {
   if (!state.events.length) return [el('p', { class: 'empty' }, 'No outages yet.')];
@@ -413,8 +464,8 @@ function historyPage() {
 }
 
 // ---------- page ----------
-const VIEWS = { overview, containers, history: historyPage };
-function view() { const v = location.hash.slice(1); return Object.hasOwn(VIEWS, v) ? v : 'overview'; }
+const VIEWS = { overview, machines, containers, history: historyPage };
+function view() { const v = location.hash.slice(1); return Object.hasOwn(VIEWS, v) && (v !== 'machines' || !state || state.proxmox) ? v : 'overview'; }
 
 let pressed = false; // between the two halves of a click its element must stay
 for (const [n, v] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) addEventListener(n, () => { pressed = v; }, true);
@@ -424,6 +475,7 @@ function render(force) {
     if (a.hash === `#${view()}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
   if (!state) { if (failed > 2) $('main').replaceChildren(el('p', { class: 'empty' }, 'Steady does not answer')); return; }
+  $('nav-machines').hidden = !state.proxmox;
   const bad = problems().length;
   document.title = bad ? `(${bad}) Steady` : 'Steady';
   if (force !== true && (pressed || document.querySelector('main details[open]'))) return; // somebody is reading or clicking
@@ -634,6 +686,7 @@ function openContainer(host, name) {
 }
 function openCheck(name) {
   const c = state.checks.find((x) => x.name === name);
+  if (c.kind === 'guest') { const i = c.target.lastIndexOf('/'); if (openGuest(c.target.slice(0, i), Number(c.target.slice(i + 1)))) return; }
   const timed = ['http', 'tcp', 'dns', 'ping'].includes(c.kind);
   const today = Math.floor(state.now / 864e5);
   const over = (n) => { let up = 0, all = 0; for (const d of c.days) if (d.t > today - n) { up += d.up; all += d.up + d.down; } return share(all ? up / all : -1); };
